@@ -4,13 +4,14 @@
 //! owns the running bench handle and the background lifecycle workers, and
 //! derives the cheap UI snapshots the view polls once a second.
 
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
 use crate::backend::{
-    self, BackupEntry, BenchComponent, BenchLayout, CachedPlayer, OnlinePlayer, Properties,
-    RunningBench, RunningPlayit, VelocityConfig, WorldDetails,
+    self, BackupEntry, BenchComponent, BenchLayout, CachedPlayer, OnlinePlayer, PlayitInfo,
+    PlayitSecretSource, Properties, RunningBench, RunningPlayit, VelocityConfig, WorldDetails,
 };
 use crate::metrics::{MetricsHistory, MetricsSampler, SysMetrics};
 
@@ -52,11 +53,14 @@ pub fn valid_player_name(name: &str) -> bool {
 pub enum LifecycleMessage {
     Setup(backend::SetupProgress),
     SetupDone(Result<(), String>),
-    StartDone(Result<(), String>),
+    StartDone(Result<(u32, Option<u32>), String>),
     StopDone(Result<(), String>),
-    RestartDone(Result<(), String>),
+    RestartDone(Result<(u32, Option<u32>), String>),
     PlayitStartDone(Result<(), String>),
+    PlayitClaimDone(Result<(), String>),
     PlayitStopDone(Result<(), String>),
+    MoveDone(Result<(BenchLayout, Option<String>), String>),
+    StackToggleDone(Result<(bool, Option<(u32, Option<u32>)>), String>),
 }
 
 /// State of the Playit.gg tunnel daemon.
@@ -66,6 +70,8 @@ pub enum TunnelPhase {
     NotInstalled,
     /// Installed but no claim secret has been created yet.
     NeedsClaim,
+    /// Running `playitd` in claim mode waiting for browser approval.
+    Claiming,
     /// Ready but not running.
     Stopped,
     Starting,
@@ -79,6 +85,7 @@ impl TunnelPhase {
         match self {
             TunnelPhase::NotInstalled => "Not installed",
             TunnelPhase::NeedsClaim => "Not claimed",
+            TunnelPhase::Claiming => "Waiting for claim",
             TunnelPhase::Stopped => "Stopped",
             TunnelPhase::Starting => "Starting",
             TunnelPhase::Running => "Running",
@@ -93,6 +100,10 @@ impl TunnelPhase {
 
     pub fn is_running(self) -> bool {
         matches!(self, TunnelPhase::Running)
+    }
+
+    pub fn is_active(self) -> bool {
+        matches!(self, TunnelPhase::Running | TunnelPhase::Claiming)
     }
 }
 
@@ -151,8 +162,14 @@ pub struct BenchState {
     pub server_properties: Option<Properties>,
     pub calcite_properties: Option<Properties>,
     pub velocity: Option<VelocityConfig>,
+    pub proxy_stack_enabled: bool,
     pub tunnel_phase: TunnelPhase,
     pub tunnel_error: Option<String>,
+    pub playit_info: PlayitInfo,
+    pub playit_secret_source: PlayitSecretSource,
+    pub playit_secret_path: Option<String>,
+    pub moving: bool,
+    config_reload_pending: bool,
     /// When the current run started (for the uptime metric).
     pub started_at: Option<std::time::Instant>,
     /// World folder size and last modification, refreshed on poll.
@@ -199,12 +216,14 @@ pub struct BenchState {
     /// Stat fingerprint of the log file at the last read, so an unchanged file
     /// is skipped without reading it.
     last_log_stat: Option<(u64, Option<std::time::SystemTime>)>,
+    last_playit_stat: Option<(u64, u64)>,
 }
 
 impl BenchState {
     pub fn new(layout: BenchLayout) -> Self {
         let (sender, messages) = mpsc::channel();
         let bench_root = layout.root().to_path_buf();
+        let proxy_stack_enabled = backend::load_proxy_stack_enabled(&layout);
         let mut state = Self {
             layout,
             phase: Phase::NeedsSetup,
@@ -217,8 +236,14 @@ impl BenchState {
             server_properties: None,
             calcite_properties: None,
             velocity: None,
+            proxy_stack_enabled,
             tunnel_phase: TunnelPhase::NotInstalled,
             tunnel_error: None,
+            playit_info: PlayitInfo::default(),
+            playit_secret_source: PlayitSecretSource::Missing,
+            playit_secret_path: None,
+            moving: false,
+            config_reload_pending: false,
             started_at: None,
             world_bytes: 0,
             world_modified: None,
@@ -250,9 +275,10 @@ impl BenchState {
             sender,
             last_players_parse: 0,
             last_log_stat: None,
+            last_playit_stat: None,
         };
         state.refresh_static();
-        state.phase = if state.layout.is_ready() {
+        state.phase = if state.layout.is_ready_for_mode(state.proxy_stack_enabled) {
             Phase::Stopped
         } else {
             Phase::NeedsSetup
@@ -264,11 +290,17 @@ impl BenchState {
     fn initial_tunnel_phase(&self) -> TunnelPhase {
         if !self.layout.has_playit() {
             TunnelPhase::NotInstalled
-        } else if !BenchLayout::playit_secret_path().is_file() {
+        } else if !self.layout.resolve_playit_secret().is_configured() {
             TunnelPhase::NeedsClaim
         } else {
             TunnelPhase::Stopped
         }
+    }
+
+    fn refresh_playit_secret_status(&mut self) {
+        let res = self.layout.resolve_playit_secret();
+        self.playit_secret_source = res.source();
+        self.playit_secret_path = res.display_path();
     }
 
     fn refresh_static(&mut self) {
@@ -313,6 +345,9 @@ impl BenchState {
             .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_string))
             .collect();
         self.backup_entries = backend::list_backup_entries(&self.layout);
+        self.proxy_stack_enabled = backend::load_proxy_stack_enabled(&self.layout);
+        self.refresh_playit_secret_status();
+        self.playit_info = backend::read_playit_info(&self.layout);
         self.refresh_world();
     }
 
@@ -477,22 +512,25 @@ impl BenchState {
                     self.starting = false;
                     self.restarting = false;
                     match result {
-                        Ok(()) => {
+                        Ok((calcite_pid, velocity_pid)) => {
                             self.phase = Phase::Running;
                             self.error = None;
                             self.started_at = Some(std::time::Instant::now());
+                            self.metrics.set_pids(Some(calcite_pid), velocity_pid);
                         }
                         Err(message) => {
                             self.phase = Phase::Failed;
                             self.error = Some(message);
+                            self.metrics.set_pids(None, None);
                         }
                     }
                 }
                 LifecycleMessage::StopDone(result) => {
                     self.stopping = false;
+                    self.metrics.set_pids(None, None);
                     match result {
                         Ok(()) => {
-                            self.phase = if self.layout.is_ready() {
+                            self.phase = if self.layout.is_ready_for_mode(self.proxy_stack_enabled) {
                                 Phase::Stopped
                             } else {
                                 Phase::NeedsSetup
@@ -510,14 +548,16 @@ impl BenchState {
                 LifecycleMessage::RestartDone(result) => {
                     self.restarting = false;
                     match result {
-                        Ok(()) => {
+                        Ok((calcite_pid, velocity_pid)) => {
                             self.phase = Phase::Running;
                             self.error = None;
                             self.started_at = Some(std::time::Instant::now());
+                            self.metrics.set_pids(Some(calcite_pid), velocity_pid);
                         }
                         Err(message) => {
                             self.phase = Phase::Failed;
                             self.error = Some(message);
+                            self.metrics.set_pids(None, None);
                         }
                     }
                 }
@@ -526,6 +566,19 @@ impl BenchState {
                     match result {
                         Ok(()) => {
                             self.tunnel_phase = TunnelPhase::Running;
+                            self.tunnel_error = None;
+                        }
+                        Err(message) => {
+                            self.tunnel_phase = TunnelPhase::Failed;
+                            self.tunnel_error = Some(message);
+                        }
+                    }
+                }
+                LifecycleMessage::PlayitClaimDone(result) => {
+                    self.playit_starting = false;
+                    match result {
+                        Ok(()) => {
+                            self.tunnel_phase = TunnelPhase::Claiming;
                             self.tunnel_error = None;
                         }
                         Err(message) => {
@@ -547,26 +600,102 @@ impl BenchState {
                         }
                     }
                 }
+                LifecycleMessage::MoveDone(result) => {
+                    self.moving = false;
+                    self.setting_up = false;
+                    match result {
+                        Ok((new_layout, warning)) => {
+                            self.layout = new_layout;
+                            self.metrics.set_bench_root(self.layout.root());
+                            self.last_log_stat = None;
+                            self.last_playit_stat = None;
+                            self.selected_log = None;
+                            self.refresh_static();
+                            self.config_reload_pending = true;
+                            self.phase = if self.layout.is_ready_for_mode(self.proxy_stack_enabled) {
+                                Phase::Stopped
+                            } else {
+                                Phase::NeedsSetup
+                            };
+                            self.tunnel_phase = self.initial_tunnel_phase();
+                            self.error = None;
+                            if let Some(warn) = warning {
+                                self.action_note = Some(warn);
+                            } else {
+                                self.action_note = Some(format!(
+                                    "Moved all server files to {}",
+                                    self.layout.root().display()
+                                ));
+                            }
+                        }
+                        Err(message) => {
+                            self.phase = if self.layout.is_ready_for_mode(self.proxy_stack_enabled) {
+                                Phase::Stopped
+                            } else {
+                                Phase::NeedsSetup
+                            };
+                            self.error = Some(message);
+                        }
+                    }
+                }
+                LifecycleMessage::StackToggleDone(result) => {
+                    self.starting = false;
+                    self.stopping = false;
+                    self.restarting = false;
+                    match result {
+                        Ok((enabled, pids)) => {
+                            self.proxy_stack_enabled = enabled;
+                            self.refresh_static();
+                            self.config_reload_pending = true;
+                            self.error = None;
+                            if let Some((c_pid, v_pid)) = pids {
+                                self.phase = Phase::Running;
+                                self.started_at = Some(std::time::Instant::now());
+                                self.metrics.set_pids(Some(c_pid), v_pid);
+                            } else {
+                                self.phase = if self.layout.is_ready_for_mode(enabled) {
+                                    Phase::Stopped
+                                } else {
+                                    Phase::NeedsSetup
+                                };
+                                self.started_at = None;
+                                self.metrics.set_pids(None, None);
+                            }
+                            self.action_note = Some(if enabled {
+                                "Velocity, Geyser & Playit.gg mode enabled.".to_string()
+                            } else {
+                                "Velocity, Geyser & Playit.gg turned off (Java-only direct mode).".to_string()
+                            });
+                        }
+                        Err(message) => {
+                            self.phase = Phase::Failed;
+                            self.error = Some(message);
+                            self.metrics.set_pids(None, None);
+                        }
+                    }
+                }
             }
         }
         changed
     }
 
     pub fn start(&mut self) {
-        if self.phase.is_busy() || !self.layout.is_ready() {
+        if self.phase.is_busy() || !self.layout.is_ready_for_mode(self.proxy_stack_enabled) {
             return;
         }
         self.starting = true;
         self.error = None;
         self.phase = Phase::Starting;
         let layout = self.layout.clone();
+        let proxy_enabled = self.proxy_stack_enabled;
         let sender = self.sender.clone();
         let bench = Arc::clone(&self.bench);
         thread::spawn(move || {
-            let result = match RunningBench::start(&layout) {
+            let result = match RunningBench::start_with_mode(&layout, proxy_enabled) {
                 Ok(running) => {
+                    let pids = running.pids();
                     *bench.lock().expect("bench lock") = Some(running);
-                    Ok(())
+                    Ok(pids)
                 }
                 Err(message) => Err(message),
             };
@@ -592,25 +721,28 @@ impl BenchState {
     }
 
     pub fn restart(&mut self) {
-        if self.phase.is_busy() || !self.layout.is_ready() {
+        if self.phase.is_busy() || !self.layout.is_ready_for_mode(self.proxy_stack_enabled) {
             return;
         }
         self.restarting = true;
         self.error = None;
         self.phase = Phase::Starting;
         let layout = self.layout.clone();
+        let proxy_enabled = self.proxy_stack_enabled;
         let sender = self.sender.clone();
         let bench = Arc::clone(&self.bench);
         thread::spawn(move || {
             let mut result = match bench.lock().expect("bench lock").take() {
                 Some(mut running) => running.stop(),
                 None => Ok(()),
-            };
+            }
+            .map(|()| (0, None));
             if result.is_ok() {
-                result = match RunningBench::start(&layout) {
+                result = match RunningBench::start_with_mode(&layout, proxy_enabled) {
                     Ok(running) => {
+                        let pids = running.pids();
                         *bench.lock().expect("bench lock") = Some(running);
-                        Ok(())
+                        Ok(pids)
                     }
                     Err(message) => Err(message),
                 };
@@ -705,43 +837,99 @@ impl BenchState {
         self.log_text = Arc::from(text);
     }
 
-    /// Check whether the server process died on its own and reflect it.
+    /// Check whether the server or Playit process died on its own and reflect it.
     pub fn poll_process(&mut self) -> bool {
-        if !self.phase.is_running() {
-            return false;
+        let mut changed = false;
+        if self.phase.is_running() {
+            let alive = {
+                let mut bench = self.bench.lock().expect("bench lock");
+                bench
+                    .as_mut()
+                    .map(|running| running.is_running())
+                    .unwrap_or(false)
+            };
+            if !alive {
+                self.bench.lock().expect("bench lock").take();
+                self.phase = Phase::Failed;
+                self.started_at = None;
+                self.metrics.set_pids(None, None);
+                self.error = Some("The server stopped unexpectedly. Check the Logs page.".into());
+                changed = true;
+            }
         }
-        let alive = {
-            let mut bench = self.bench.lock().expect("bench lock");
-            bench
-                .as_mut()
-                .map(|running| running.is_running())
-                .unwrap_or(false)
-        };
-        if !alive {
-            self.bench.lock().expect("bench lock").take();
-            self.phase = Phase::Failed;
-            self.started_at = None;
-            self.error = Some("The server stopped unexpectedly. Check the Logs page.".into());
-            return true;
+        if self.tunnel_phase.is_active() {
+            let alive = {
+                let mut playit = self.playit.lock().expect("playit lock");
+                playit
+                    .as_mut()
+                    .map(|running| running.is_running())
+                    .unwrap_or(false)
+            };
+            if !alive {
+                self.playit.lock().expect("playit lock").take();
+                self.tunnel_phase = if self.layout.resolve_playit_secret().is_configured() {
+                    TunnelPhase::Failed
+                } else {
+                    self.initial_tunnel_phase()
+                };
+                if self.tunnel_phase == TunnelPhase::Failed {
+                    self.tunnel_error =
+                        Some("Playit.gg tunnel exited unexpectedly. Check the Playit.gg tab.".into());
+                }
+                changed = true;
+            }
         }
-        false
+        changed
+    }
+
+    /// Poll Playit.gg log files and claim state; returns true if anything changed.
+    pub fn poll_playit(&mut self) -> bool {
+        let log_len = std::fs::metadata(self.layout.playit_log())
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let console_len = std::fs::metadata(self.layout.playit_console_log())
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let stat = (log_len, console_len);
+        let mut changed = false;
+        if self.last_playit_stat != Some(stat) {
+            self.last_playit_stat = Some(stat);
+            self.playit_info = backend::read_playit_info(&self.layout);
+            changed = true;
+        }
+        let prev_source = self.playit_secret_source;
+        self.refresh_playit_secret_status();
+        if self.playit_secret_source != prev_source {
+            changed = true;
+            if self.tunnel_phase == TunnelPhase::Claiming
+                && self.layout.resolve_playit_secret().is_configured()
+            {
+                self.tunnel_phase = TunnelPhase::Running;
+                self.tunnel_error = None;
+            } else if self.tunnel_phase == TunnelPhase::NeedsClaim
+                && self.layout.resolve_playit_secret().is_configured()
+            {
+                self.tunnel_phase = TunnelPhase::Stopped;
+            }
+        }
+        changed
     }
 
     /// Start the Playit.gg tunnel daemon in a background worker.
     pub fn start_tunnel(&mut self) {
-        if self.tunnel_phase.is_busy() || self.tunnel_phase.is_running() {
+        if self.tunnel_phase.is_busy() || self.tunnel_phase.is_active() {
             return;
         }
-        if self.tunnel_phase == TunnelPhase::NotInstalled {
+        if !self.layout.has_playit() {
             self.tunnel_error = Some("Playit.gg is not installed. Run setup first.".into());
             self.tunnel_phase = TunnelPhase::Failed;
             return;
         }
-        if self.tunnel_phase == TunnelPhase::NeedsClaim {
-            self.tunnel_error = Some(
-                "No Playit.gg secret yet. Claim the agent first (the secret is stored at %LOCALAPPDATA%\\playit_gg\\playit.toml)."
-                    .into(),
-            );
+        if !self.layout.resolve_playit_secret().is_configured() {
+            self.tunnel_error = Some(format!(
+                "No Playit.gg secret configured yet. Use Claim in browser or paste a secret key (saved inside {}).",
+                self.layout.playit_dir().display()
+            ));
             self.tunnel_phase = TunnelPhase::Failed;
             return;
         }
@@ -763,9 +951,38 @@ impl BenchState {
         });
     }
 
+    /// Start `playitd.exe` in non-admin claim mode so the user can claim via
+    /// browser without needing `%LOCALAPPDATA%\playit_gg` or admin privileges.
+    pub fn start_tunnel_claim(&mut self) {
+        if self.tunnel_phase.is_busy() || self.tunnel_phase.is_active() {
+            return;
+        }
+        if !self.layout.has_playit() {
+            self.tunnel_error = Some("Playit.gg is not installed. Run setup first.".into());
+            self.tunnel_phase = TunnelPhase::Failed;
+            return;
+        }
+        self.playit_starting = true;
+        self.tunnel_error = None;
+        self.tunnel_phase = TunnelPhase::Starting;
+        let layout = self.layout.clone();
+        let sender = self.sender.clone();
+        let playit = Arc::clone(&self.playit);
+        thread::spawn(move || {
+            let result = match RunningPlayit::start_claim(&layout) {
+                Ok(running) => {
+                    *playit.lock().expect("playit lock") = Some(running);
+                    Ok(())
+                }
+                Err(message) => Err(message),
+            };
+            let _ = sender.send(LifecycleMessage::PlayitClaimDone(result));
+        });
+    }
+
     /// Stop the Playit.gg tunnel daemon in a background worker.
     pub fn stop_tunnel(&mut self) {
-        if self.playit_stopping || !self.tunnel_phase.is_running() {
+        if self.playit_stopping || !self.tunnel_phase.is_active() {
             return;
         }
         self.playit_stopping = true;
@@ -779,6 +996,161 @@ impl BenchState {
             };
             let _ = sender.send(LifecycleMessage::PlayitStopDone(result));
         });
+    }
+
+    /// Save a manually pasted Playit.gg secret key into the bench folder (no admin).
+    pub fn save_playit_secret_key(&mut self, secret: &str) -> Result<(), String> {
+        backend::save_playit_secret_key(&self.layout, secret)?;
+        self.refresh_playit_secret_status();
+        self.tunnel_error = None;
+        if !self.tunnel_phase.is_active() {
+            self.tunnel_phase = self.initial_tunnel_phase();
+        }
+        Ok(())
+    }
+
+    /// Import `%LOCALAPPDATA%\playit_gg\playit.toml` into the bench if readable.
+    pub fn import_playit_from_local_app_data(&mut self) -> Result<(), String> {
+        let src = BenchLayout::playit_secret_path();
+        backend::import_playit_toml(&self.layout, &src)?;
+        self.refresh_playit_secret_status();
+        self.tunnel_error = None;
+        if !self.tunnel_phase.is_active() {
+            self.tunnel_phase = self.initial_tunnel_phase();
+        }
+        Ok(())
+    }
+
+    /// Clear the bench-local Playit secret so the user can re-claim.
+    pub fn clear_playit_secret(&mut self) -> Result<(), String> {
+        if self.tunnel_phase.is_active() {
+            return Err("Stop the Playit.gg tunnel before clearing its secret.".to_string());
+        }
+        backend::clear_playit_secret(&self.layout)?;
+        self.refresh_playit_secret_status();
+        self.tunnel_error = None;
+        self.tunnel_phase = self.initial_tunnel_phase();
+        Ok(())
+    }
+
+    /// Move every server bench file to a new folder/drive (e.g. from C: to D:)
+    /// and persist the new location across launches.
+    pub fn move_bench(&mut self, dest_root: String) {
+        if self.phase.is_busy()
+            || self.phase.is_running()
+            || self.tunnel_phase.is_active()
+            || self.tunnel_phase.is_busy()
+            || self.moving
+            || self.setting_up
+        {
+            self.error = Some(
+                "Stop the server and Playit.gg tunnel before moving the bench to another drive."
+                    .to_string(),
+            );
+            return;
+        }
+        let dest = PathBuf::from(dest_root.trim());
+        if let Err(err) = backend::validate_move_destination(self.layout.root(), &dest) {
+            self.error = Some(err);
+            return;
+        }
+        self.moving = true;
+        self.setting_up = true;
+        self.phase = Phase::SettingUp;
+        self.error = None;
+        self.setup_step = "Moving bench".into();
+        self.setup_detail = format!("Copying server files to {}…", dest.display());
+        let from = self.layout.clone();
+        let sender = self.sender.clone();
+        thread::spawn(move || {
+            let result = backend::move_bench(&from, &dest, &mut |progress| {
+                let _ = sender.send(LifecycleMessage::Setup(progress));
+            });
+            let _ = sender.send(LifecycleMessage::MoveDone(result));
+        });
+    }
+
+    /// Turn Velocity, Geyser/Floodgate, and Playit.gg on or off together.
+    /// When turning off, Playit is stopped, Velocity is skipped, and Calcite
+    /// switches to direct Java listening (`0.0.0.0:25565`, `velocity-forwarding=false`).
+    pub fn set_proxy_stack_enabled(&mut self, enabled: bool) {
+        if self.phase.is_busy() || self.setting_up || self.moving {
+            return;
+        }
+        if !enabled && self.tunnel_phase.is_active() {
+            self.stop_tunnel();
+        }
+        let was_running = self.phase.is_running();
+        if was_running {
+            self.restarting = true;
+            self.phase = Phase::Starting;
+            self.error = None;
+            let layout = self.layout.clone();
+            let sender = self.sender.clone();
+            let bench = Arc::clone(&self.bench);
+            thread::spawn(move || {
+                let stop_res = match bench.lock().expect("bench lock").take() {
+                    Some(mut running) => running.stop(),
+                    None => Ok(()),
+                };
+                let result = stop_res
+                    .and_then(|()| backend::apply_proxy_stack_mode(&layout, enabled))
+                    .and_then(|()| RunningBench::start_with_mode(&layout, enabled))
+                    .map(|running| {
+                        let pids = running.pids();
+                        *bench.lock().expect("bench lock") = Some(running);
+                        (enabled, Some(pids))
+                    });
+                let _ = sender.send(LifecycleMessage::StackToggleDone(result));
+            });
+        } else {
+            let result = backend::apply_proxy_stack_mode(&self.layout, enabled);
+            match result {
+                Ok(()) => {
+                    self.proxy_stack_enabled = enabled;
+                    self.refresh_static();
+                    self.config_reload_pending = true;
+                    self.phase = if self.layout.is_ready_for_mode(enabled) {
+                        Phase::Stopped
+                    } else {
+                        Phase::NeedsSetup
+                    };
+                    self.error = None;
+                    self.action_note = Some(if enabled {
+                        "Velocity, Geyser & Playit.gg mode enabled.".to_string()
+                    } else {
+                        "Velocity, Geyser & Playit.gg turned off (Java-only direct mode).".to_string()
+                    });
+                }
+                Err(err) => {
+                    self.error = Some(err);
+                }
+            }
+        }
+    }
+
+    /// Start the server (and Velocity + Playit.gg if proxy stack is enabled and ready).
+    pub fn start_all(&mut self) {
+        if !self.phase.is_running() && !self.phase.is_busy() {
+            self.start();
+        }
+        if self.proxy_stack_enabled
+            && self.layout.is_playit_ready()
+            && !self.tunnel_phase.is_active()
+            && !self.tunnel_phase.is_busy()
+        {
+            self.start_tunnel();
+        }
+    }
+
+    /// Stop the server, Velocity, and Playit.gg together.
+    pub fn stop_all(&mut self) {
+        if self.tunnel_phase.is_active() {
+            self.stop_tunnel();
+        }
+        if self.phase.is_running() || self.phase.is_busy() {
+            self.stop();
+        }
     }
 
     pub fn setup(&mut self) {
@@ -958,6 +1330,12 @@ impl BenchState {
 
     pub fn components(&self) -> Vec<BenchComponent> {
         self.layout.readiness()
+    }
+
+    pub fn take_config_reloaded(&mut self) -> bool {
+        let pending = self.config_reload_pending;
+        self.config_reload_pending = false;
+        pending
     }
 }
 

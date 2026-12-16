@@ -142,6 +142,37 @@ impl BenchLayout {
 
     // ---- Playit.gg tunnel ----
 
+    /// Persistent file storing a custom bench folder path (e.g. on D:\).
+    pub fn bench_location_file() -> PathBuf {
+        dirs_app_data()
+            .join("CalciteControl")
+            .join("bench-location.txt")
+    }
+
+    /// Load the user's chosen bench root, or fall back to [`Self::default_root`].
+    pub fn load_or_default() -> Self {
+        if let Ok(text) = fs::read_to_string(Self::bench_location_file()) {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                return Self::new(PathBuf::from(trimmed));
+            }
+        }
+        Self::new(Self::default_root())
+    }
+
+    /// Persist the bench root path so future launches open from the same drive.
+    pub fn save_bench_root(root: &Path) -> Result<(), String> {
+        let path = Self::bench_location_file();
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        fs::write(&path, root.to_string_lossy().as_ref()).map_err(|e| e.to_string())
+    }
+
+    pub fn bench_config_file(&self) -> PathBuf {
+        self.root.join("bench-config.ini")
+    }
+
     /// The Playit agent binaries live here (`playitd.exe` is the daemon).
     pub fn playit_dir(&self) -> PathBuf {
         self.root.join("playit")
@@ -151,12 +182,29 @@ impl BenchLayout {
         self.playit_dir().join("playitd.exe")
     }
 
+    /// Bench-owned Playit secret file (`<root>/playit/playit.toml`).
+    /// Writable without administrator privileges and moves with the bench.
+    pub fn playit_bench_secret_path(&self) -> PathBuf {
+        self.playit_dir().join("playit.toml")
+    }
+
+    /// Bench-owned raw Playit secret key file (`<root>/playit/secret.key`),
+    /// saved when the user pastes a key from the Playit dashboard.
+    pub fn playit_key_file(&self) -> PathBuf {
+        self.playit_dir().join("secret.key")
+    }
+
     /// The tunnel daemon writes its own log here.
     pub fn playit_log(&self) -> PathBuf {
         self.logs_dir().join("playit.log")
     }
 
-    /// Playit stores its claim secret here on Windows (portable mode):
+    /// Captured stdout/stderr of `playitd.exe` (includes claim URLs and addresses).
+    pub fn playit_console_log(&self) -> PathBuf {
+        self.logs_dir().join("playit.console.log")
+    }
+
+    /// Playit's legacy default path on Windows (portable mode):
     /// `%LOCALAPPDATA%\playit_gg\playit.toml`.
     pub fn playit_secret_path() -> PathBuf {
         dirs_app_data().join("playit_gg").join("playit.toml")
@@ -167,9 +215,40 @@ impl BenchLayout {
         self.playitd_exe().is_file()
     }
 
-    /// True when the daemon binary and a claimed secret both exist.
+    /// Resolve an accessible Playit secret without requiring admin privileges.
+    /// Checks the bench-owned `playit.toml`, then `secret.key`, and finally
+    /// `%LOCALAPPDATA%\playit_gg\playit.toml` only if readable by the current user.
+    pub fn resolve_playit_secret(&self) -> PlayitSecretResolution {
+        let bench_toml = self.playit_bench_secret_path();
+        if is_readable_non_empty(&bench_toml) {
+            return PlayitSecretResolution::TomlFile {
+                path: bench_toml,
+                source: PlayitSecretSource::BenchToml,
+            };
+        }
+        let key_file = self.playit_key_file();
+        if let Ok(raw) = fs::read_to_string(&key_file) {
+            let trimmed = raw.trim().to_string();
+            if !trimmed.is_empty() {
+                return PlayitSecretResolution::RawKey {
+                    key: trimmed,
+                    path: key_file,
+                };
+            }
+        }
+        let legacy = Self::playit_secret_path();
+        if is_readable_non_empty(&legacy) {
+            return PlayitSecretResolution::TomlFile {
+                path: legacy,
+                source: PlayitSecretSource::LocalAppData,
+            };
+        }
+        PlayitSecretResolution::Missing
+    }
+
+    /// True when the daemon binary and an accessible secret both exist.
     pub fn is_playit_ready(&self) -> bool {
-        self.has_playit() && Self::playit_secret_path().is_file()
+        self.has_playit() && self.resolve_playit_secret().is_configured()
     }
 
     /// Locate `java.exe` under the bench's bundled JDK.
@@ -177,11 +256,20 @@ impl BenchLayout {
         find_file(&self.jdk_dir(), "java.exe")
     }
 
-    /// True when the bench has everything needed to start.
+    /// True when the bench has everything needed to start in full proxy mode.
     pub fn is_ready(&self) -> bool {
         self.calcite_exe().is_file()
             && self.velocity_jar().is_file()
             && self.find_java().is_some()
+    }
+
+    /// True when the bench has everything needed for the selected mode.
+    pub fn is_ready_for_mode(&self, proxy_enabled: bool) -> bool {
+        if proxy_enabled {
+            self.is_ready()
+        } else {
+            self.calcite_exe().is_file()
+        }
     }
 
     /// Readiness broken down for the setup panel.
@@ -215,6 +303,61 @@ impl BenchLayout {
             },
         ]
     }
+}
+
+/// Where the active Playit.gg secret was found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlayitSecretSource {
+    BenchToml,
+    BenchKey,
+    LocalAppData,
+    Missing,
+}
+
+/// Resolved Playit.gg secret configuration (never requires admin privileges).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PlayitSecretResolution {
+    TomlFile {
+        path: PathBuf,
+        source: PlayitSecretSource,
+    },
+    RawKey {
+        key: String,
+        path: PathBuf,
+    },
+    Missing,
+}
+
+impl PlayitSecretResolution {
+    pub fn is_configured(&self) -> bool {
+        !matches!(self, PlayitSecretResolution::Missing)
+    }
+
+    pub fn source(&self) -> PlayitSecretSource {
+        match self {
+            PlayitSecretResolution::TomlFile { source, .. } => *source,
+            PlayitSecretResolution::RawKey { .. } => PlayitSecretSource::BenchKey,
+            PlayitSecretResolution::Missing => PlayitSecretSource::Missing,
+        }
+    }
+
+    pub fn display_path(&self) -> Option<String> {
+        match self {
+            PlayitSecretResolution::TomlFile { path, .. }
+            | PlayitSecretResolution::RawKey { path, .. } => Some(path.display().to_string()),
+            PlayitSecretResolution::Missing => None,
+        }
+    }
+}
+
+fn is_readable_non_empty(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() == 0 {
+        return false;
+    }
+    fs::File::open(path).is_ok()
 }
 
 /// One component's presence in the bench setup.
@@ -1272,26 +1415,42 @@ fn copy_recursive(source: &Path, destination: &Path) -> io::Result<()> {
 // Running the bench
 // ---------------------------------------------------------------------------
 
-/// A running Calcite + Velocity pair.
+/// A running Calcite server (plus Velocity proxy when proxy/Bedrock mode is enabled).
 pub struct RunningBench {
     calcite: Child,
-    velocity: Child,
+    velocity: Option<Child>,
     /// Calcite's console input; server commands like `op <player>` go here.
     calcite_stdin: Option<std::process::ChildStdin>,
     started: Instant,
 }
 
 impl RunningBench {
-    /// Start Calcite, wait for it to begin listening, then start Velocity.
+    /// Start Calcite and, when proxy mode is enabled, Velocity.
     pub fn start(layout: &BenchLayout) -> Result<Self, String> {
-        if !layout.is_ready() {
+        Self::start_with_mode(layout, load_proxy_stack_enabled(layout))
+    }
+
+    /// Start Calcite (and Velocity if `proxy_enabled` is true).
+    pub fn start_with_mode(layout: &BenchLayout, proxy_enabled: bool) -> Result<Self, String> {
+        if !layout.is_ready_for_mode(proxy_enabled) {
             return Err(
                 "The bench is not set up yet. Finish setup before starting the server.".to_string(),
             );
         }
-        let java = layout
-            .find_java()
-            .ok_or_else(|| "java.exe was not found in the bundled JDK.".to_string())?;
+        let java = if proxy_enabled {
+            Some(
+                layout
+                    .find_java()
+                    .ok_or_else(|| "java.exe was not found in the bundled JDK.".to_string())?,
+            )
+        } else {
+            None
+        };
+
+        let calcite_port = Properties::load(&layout.server_properties())
+            .ok()
+            .and_then(|p| p.get("server-port").and_then(|v| v.trim().parse::<u16>().ok()))
+            .unwrap_or(if proxy_enabled { 25566 } else { 25565 });
 
         // Calcite: stdout and stderr are appended to the bench log; stdin is a
         // pipe so the console can send server commands.
@@ -1311,30 +1470,36 @@ impl RunningBench {
 
         // Wait for Calcite to open its port before starting Velocity. If it
         // never comes up, stop what we started and report the log to check.
-        if !wait_for_port("127.0.0.1", 25566, Duration::from_secs(30)) {
+        if !wait_for_port("127.0.0.1", calcite_port, Duration::from_secs(30)) {
             let _ = kill_tree(&mut calcite);
             return Err(format!(
-                "Calcite did not start listening on 127.0.0.1:25566. See {}",
+                "Calcite did not start listening on 127.0.0.1:{calcite_port}. See {}",
                 layout.calcite_log().display()
             ));
         }
 
-        let velocity_out = open_log(&layout.velocity_log())?;
-        let velocity_err = velocity_out.try_clone().map_err(|e| e.to_string())?;
-        let mut velocity_cmd = Command::new(&java);
-        velocity_cmd
-            .arg("-Xms512M")
-            .arg("-Xmx1G")
-            .arg("-jar")
-            .arg("velocity.jar")
-            .current_dir(layout.velocity_dir())
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(velocity_out))
-            .stderr(Stdio::from(velocity_err));
-        hide_console(&mut velocity_cmd);
-        let velocity = velocity_cmd
-            .spawn()
-            .map_err(|e| format!("Couldn't start Velocity: {e}"))?;
+        let velocity = if let Some(java) = java {
+            let velocity_out = open_log(&layout.velocity_log())?;
+            let velocity_err = velocity_out.try_clone().map_err(|e| e.to_string())?;
+            let mut velocity_cmd = Command::new(&java);
+            velocity_cmd
+                .arg("-Xms512M")
+                .arg("-Xmx1G")
+                .arg("-jar")
+                .arg("velocity.jar")
+                .current_dir(layout.velocity_dir())
+                .stdin(Stdio::null())
+                .stdout(Stdio::from(velocity_out))
+                .stderr(Stdio::from(velocity_err));
+            hide_console(&mut velocity_cmd);
+            let child = velocity_cmd.spawn().map_err(|e| {
+                let _ = kill_tree(&mut calcite);
+                format!("Couldn't start Velocity: {e}")
+            })?;
+            Some(child)
+        } else {
+            None
+        };
 
         Ok(Self {
             calcite,
@@ -1344,13 +1509,20 @@ impl RunningBench {
         })
     }
 
+    pub fn pids(&self) -> (u32, Option<u32>) {
+        (self.calcite.id(), self.velocity.as_ref().map(|v| v.id()))
+    }
+
     pub fn uptime(&self) -> Duration {
         self.started.elapsed()
     }
 
     pub fn is_running(&mut self) -> bool {
         let calcite = matches!(self.calcite.try_wait(), Ok(None));
-        let velocity = matches!(self.velocity.try_wait(), Ok(None));
+        let velocity = match self.velocity.as_mut() {
+            Some(v) => matches!(v.try_wait(), Ok(None)),
+            None => true,
+        };
         calcite && velocity
     }
 
@@ -1368,7 +1540,10 @@ impl RunningBench {
     /// Stop both processes and their children.
     pub fn stop(&mut self) -> Result<(), String> {
         let calcite = kill_tree(&mut self.calcite);
-        let velocity = kill_tree(&mut self.velocity);
+        let velocity = match self.velocity.as_mut() {
+            Some(v) => kill_tree(v),
+            None => Ok(()),
+        };
         calcite.and(velocity)
     }
 }
@@ -1385,9 +1560,8 @@ pub struct RunningPlayit {
 }
 
 impl RunningPlayit {
-    /// Start `playitd.exe` against the claimed secret file, writing its log to
-    /// the bench logs folder. The daemon creates the tunnel mapping for the
-    /// server's port (`25565` by default in a Playit-managed agent).
+    /// Start `playitd.exe` against the resolved secret (bench `playit.toml`,
+    /// `secret.key`, or readable `%LOCALAPPDATA%`), without needing admin rights.
     pub fn start(layout: &BenchLayout) -> Result<Self, String> {
         if !layout.has_playit() {
             return Err(format!(
@@ -1395,27 +1569,63 @@ impl RunningPlayit {
                 layout.playit_dir().display()
             ));
         }
-        let secret = BenchLayout::playit_secret_path();
-        if !secret.is_file() {
+        let secret = layout.resolve_playit_secret();
+        if !secret.is_configured() {
             return Err(format!(
-                "No Playit.gg secret found at {}. Claim the agent first (run playitd once, or use the Playit app) and try again.",
-                secret.display()
+                "No Playit.gg secret configured. Claim in browser or paste a secret key in the Playit.gg tab (stored at {}).",
+                layout.playit_bench_secret_path().display()
             ));
         }
+        Self::spawn_with_secret(layout, Some(secret))
+    }
+
+    /// Start `playitd.exe` in non-admin interactive claim mode, writing the
+    /// resulting `playit.toml` inside `<bench_root>/playit/playit.toml`.
+    pub fn start_claim(layout: &BenchLayout) -> Result<Self, String> {
+        if !layout.has_playit() {
+            return Err(format!(
+                "playitd.exe was not found in {}. Run setup first.",
+                layout.playit_dir().display()
+            ));
+        }
+        let _ = truncate_file(&layout.playit_console_log());
+        Self::spawn_with_secret(layout, None)
+    }
+
+    fn spawn_with_secret(
+        layout: &BenchLayout,
+        secret: Option<PlayitSecretResolution>,
+    ) -> Result<Self, String> {
         if let Some(parent) = layout.playit_log().parent() {
             let _ = fs::create_dir_all(parent);
         }
+        let _ = fs::create_dir_all(layout.playit_dir());
+
+        let console_out = open_log(&layout.playit_console_log())?;
+        let console_err = console_out.try_clone().map_err(|e| e.to_string())?;
 
         let mut command = Command::new(layout.playitd_exe());
+        match secret {
+            Some(PlayitSecretResolution::TomlFile { path, .. }) => {
+                command.arg("--secret-path").arg(path);
+            }
+            Some(PlayitSecretResolution::RawKey { key, .. }) => {
+                command.arg("--secret").arg(&key);
+                command.env("SECRET_KEY", &key);
+            }
+            Some(PlayitSecretResolution::Missing) | None => {
+                command
+                    .arg("--secret-path")
+                    .arg(layout.playit_bench_secret_path());
+            }
+        }
         command
-            .arg("--secret-path")
-            .arg(&secret)
             .arg("--log-path")
             .arg(layout.playit_log())
             .current_dir(layout.playit_dir())
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stdout(Stdio::from(console_out))
+            .stderr(Stdio::from(console_err));
 
         hide_console(&mut command);
 
@@ -2206,6 +2416,282 @@ pub fn lobby_port_mismatch(lobby: &str, server_port: &str) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// Proxy/Bedrock stack toggle, Playit.gg info & secret helpers, drive migration
+// ---------------------------------------------------------------------------
+
+/// Read whether the Velocity + Geyser + Playit.gg stack is enabled. Defaults to `true`.
+pub fn load_proxy_stack_enabled(layout: &BenchLayout) -> bool {
+    Properties::load(&layout.bench_config_file())
+        .ok()
+        .and_then(|props| props.get("proxy-stack-enabled").map(|v| v != "false"))
+        .unwrap_or(true)
+}
+
+/// Enable or disable the Velocity/Geyser/Playit.gg stack cleanly, updating
+/// `calcite.properties` (`velocity-forwarding`) and `server.properties`
+/// (`server-ip` / `server-port`) so Java players can connect directly when
+/// the Bedrock/proxy stack is turned off.
+pub fn apply_proxy_stack_mode(layout: &BenchLayout, enabled: bool) -> Result<(), String> {
+    let mut cfg = Properties::load(&layout.bench_config_file()).unwrap_or_default();
+    cfg.set("proxy-stack-enabled", if enabled { "true" } else { "false" });
+    cfg.save(&layout.bench_config_file())
+        .map_err(|e| format!("Couldn't save bench-config.ini: {e}"))?;
+
+    if layout.calcite_properties().is_file() || layout.calcite_dir().is_dir() {
+        let mut cprops =
+            Properties::load(&layout.calcite_properties()).unwrap_or_default();
+        cprops.set("velocity-forwarding", if enabled { "true" } else { "false" });
+        cprops
+            .save(&layout.calcite_properties())
+            .map_err(|e| format!("Couldn't update calcite.properties: {e}"))?;
+    }
+
+    if layout.server_properties().is_file() {
+        let mut sprops =
+            Properties::load(&layout.server_properties()).map_err(|e| e.to_string())?;
+        if enabled {
+            let lobby_port = fs::read_to_string(layout.velocity_toml())
+                .ok()
+                .and_then(|text| {
+                    VelocityConfig::parse(&text)
+                        .server("lobby")
+                        .and_then(|v| v.rsplit_once(':').map(|(_, p)| p.trim().to_string()))
+                })
+                .filter(|p| !p.is_empty())
+                .unwrap_or_else(|| "25566".to_string());
+            sprops.set("server-ip", "127.0.0.1");
+            sprops.set("server-port", lobby_port);
+        } else {
+            sprops.set("server-ip", "0.0.0.0");
+            sprops.set("server-port", "25565");
+        }
+        sprops
+            .save(&layout.server_properties())
+            .map_err(|e| format!("Couldn't update server.properties: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Save a pasted Playit.gg agent secret key into `<bench>/playit/secret.key`
+/// (no administrator privileges required).
+pub fn save_playit_secret_key(layout: &BenchLayout, secret: &str) -> Result<(), String> {
+    let key = secret.trim();
+    if key.is_empty() || key.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("Enter a valid Playit.gg secret key without spaces.".to_string());
+    }
+    fs::create_dir_all(layout.playit_dir()).map_err(|e| e.to_string())?;
+    let _ = fs::remove_file(layout.playit_bench_secret_path());
+    fs::write(layout.playit_key_file(), key)
+        .map_err(|e| format!("Couldn't save Playit secret key: {e}"))
+}
+
+/// Import an existing `playit.toml` file into `<bench>/playit/playit.toml`.
+pub fn import_playit_toml(layout: &BenchLayout, source: &Path) -> Result<(), String> {
+    if !is_readable_non_empty(source) {
+        return Err(format!(
+            "Cannot read a valid playit.toml at {}.",
+            source.display()
+        ));
+    }
+    let content = fs::read_to_string(source)
+        .map_err(|e| format!("Couldn't read {}: {e}", source.display()))?;
+    fs::create_dir_all(layout.playit_dir()).map_err(|e| e.to_string())?;
+    let _ = fs::remove_file(layout.playit_key_file());
+    fs::write(layout.playit_bench_secret_path(), content)
+        .map_err(|e| format!("Couldn't write bench playit.toml: {e}"))
+}
+
+/// Remove the bench-local Playit secret so the agent can be re-claimed.
+pub fn clear_playit_secret(layout: &BenchLayout) -> Result<(), String> {
+    for path in [layout.playit_bench_secret_path(), layout.playit_key_file()] {
+        if path.exists() {
+            fs::remove_file(&path).map_err(|e| format!("Couldn't remove {}: {e}", path.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Connection details parsed from Playit.gg daemon logs.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PlayitInfo {
+    pub claim_url: Option<String>,
+    pub addresses: Vec<String>,
+    pub last_status: Option<String>,
+    pub is_connected: bool,
+    pub log_tail: String,
+}
+
+/// Parse Playit.gg claim URLs, public tunnel addresses, and status from log text.
+pub fn parse_playit_logs(log_text: &str, console_text: &str) -> PlayitInfo {
+    let mut info = PlayitInfo::default();
+    let combined = if console_text.is_empty() {
+        log_text.to_string()
+    } else if log_text.is_empty() {
+        console_text.to_string()
+    } else {
+        format!("{log_text}\n{console_text}")
+    };
+
+    for line in combined.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // Extract claim URL like https://playit.gg/claim/xxxx
+        if let Some(pos) = trimmed.find("https://playit.gg/claim/") {
+            let url: String = trimmed[pos..]
+                .chars()
+                .take_while(|c| !c.is_whitespace() && *c != '"' && *c != '\'' && *c != ')')
+                .collect();
+            if url.len() > "https://playit.gg/claim/".len() {
+                info.claim_url = Some(url);
+            }
+        }
+        // Extract public tunnel endpoints (*.joinmc.link, *.ply.gg, *.playit.gg, etc.)
+        for token in trimmed.split(|c: char| c.is_whitespace() || matches!(c, ',' | '"' | '\'' | '(' | ')' | '[' | ']')) {
+            let clean = token.trim_matches(|c: char| matches!(c, '.' | ';' | ','));
+            if is_playit_tunnel_address(clean) && !info.addresses.iter().any(|a| a == clean) {
+                info.addresses.push(clean.to_string());
+            }
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.contains("tunnel running")
+            || lower.contains("registered")
+            || lower.contains("connected")
+            || lower.contains("setup")
+            || lower.contains("tunnels")
+        {
+            info.last_status = Some(trimmed.to_string());
+            if lower.contains("tunnel running") || lower.contains("connected") {
+                info.is_connected = true;
+            }
+        }
+    }
+
+    let lines: Vec<&str> = combined.lines().collect();
+    let start = lines.len().saturating_sub(120);
+    info.log_tail = lines[start..].join("\n");
+    info
+}
+
+fn is_playit_tunnel_address(token: &str) -> bool {
+    if token.starts_with("http://") || token.starts_with("https://") {
+        return false;
+    }
+    let host = token.split(':').next().unwrap_or(token);
+    if host.ends_with(".joinmc.link")
+        || host.ends_with(".ply.gg")
+        || (host.ends_with(".playit.gg") && host != "playit.gg" && host != "api.playit.gg")
+    {
+        return !host.contains('/');
+    }
+    false
+}
+
+/// Read and parse Playit.gg logs from the bench logs folder.
+pub fn read_playit_info(layout: &BenchLayout) -> PlayitInfo {
+    let log = read_tail(&layout.playit_log(), 64 * 1024).unwrap_or_default();
+    let console = read_tail(&layout.playit_console_log(), 64 * 1024).unwrap_or_default();
+    parse_playit_logs(&log, &console)
+}
+
+/// List available Windows drive roots (e.g. `["C:", "D:"]`), or `["/"]` elsewhere.
+pub fn available_drives() -> Vec<String> {
+    #[cfg(windows)]
+    {
+        ('C'..='Z')
+            .filter_map(|letter| {
+                let root = format!("{letter}:\\");
+                Path::new(&root).is_dir().then(|| format!("{letter}:"))
+            })
+            .collect()
+    }
+    #[cfg(not(windows))]
+    {
+        vec!["/".to_string()]
+    }
+}
+
+/// Validate a destination folder for moving the bench.
+pub fn validate_move_destination(from: &Path, to: &Path) -> Result<PathBuf, String> {
+    let to_str = to.to_string_lossy().trim().to_string();
+    if to_str.is_empty() {
+        return Err("Enter a destination folder path.".to_string());
+    }
+    let dest = PathBuf::from(&to_str);
+    if !dest.is_absolute() {
+        return Err("Destination must be an absolute path (for example D:\\CalciteServer\\calcite-bench).".to_string());
+    }
+    let norm_from = normalize_path_for_compare(from);
+    let norm_dest = normalize_path_for_compare(&dest);
+    if norm_from == norm_dest {
+        return Err("The bench is already in that folder.".to_string());
+    }
+    if norm_dest.starts_with(&norm_from) {
+        return Err("Destination cannot be inside the current bench folder.".to_string());
+    }
+    Ok(dest)
+}
+
+fn normalize_path_for_compare(path: &Path) -> PathBuf {
+    let cleaned = path.to_string_lossy().replace('/', "\\");
+    let trimmed = cleaned.trim_end_matches('\\').to_ascii_lowercase();
+    PathBuf::from(trimmed)
+}
+
+/// Move all bench files from `from` to `to_root`, persist the new location in
+/// `bench-location.txt`, and remove the old folder to free space on the source drive.
+/// Returns `(new_layout, optional_cleanup_warning)`.
+pub fn move_bench(
+    from: &BenchLayout,
+    to_root: &Path,
+    on_progress: &mut dyn FnMut(SetupProgress),
+) -> Result<(BenchLayout, Option<String>), String> {
+    let dest = validate_move_destination(from.root(), to_root)?;
+    let new_layout = BenchLayout::new(&dest);
+
+    if from.root().exists() {
+        log_progress(
+            on_progress,
+            "Moving bench",
+            format!("Copying files to {}…", dest.display()),
+        );
+        copy_dir_contents(from.root(), &dest)?;
+
+        // Verify key artifacts copied cleanly before deleting source.
+        if from.calcite_exe().is_file() && !new_layout.calcite_exe().is_file() {
+            return Err("Verification failed: calcite.exe missing at destination.".to_string());
+        }
+        if from.velocity_jar().is_file() && !new_layout.velocity_jar().is_file() {
+            return Err("Verification failed: velocity.jar missing at destination.".to_string());
+        }
+    } else {
+        fs::create_dir_all(&dest).map_err(|e| format!("Couldn't create {}: {e}", dest.display()))?;
+    }
+
+    BenchLayout::save_bench_root(&dest)?;
+
+    let mut warning = None;
+    if from.root().exists() {
+        log_progress(
+            on_progress,
+            "Cleaning up",
+            format!("Removing old files from {}…", from.root().display()),
+        );
+        if let Err(err) = fs::remove_dir_all(from.root()) {
+            warning = Some(format!(
+                "Moved to {}, but some files in {} could not be deleted automatically ({err}). You can delete the old folder manually.",
+                dest.display(),
+                from.root().display()
+            ));
+        }
+    }
+
+    log_progress(on_progress, "Done", format!("Bench moved to {}.", dest.display()));
+    Ok((new_layout, warning))
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
@@ -2588,5 +3074,74 @@ mod tests {
         assert_eq!(banned.len(), 1);
         assert_eq!(banned[0].name, "Griefer");
         let _ = fs::remove_dir_all(layout.root());
+    }
+
+    #[test]
+    fn playit_secret_resolves_bench_files_without_admin() {
+        let layout = temp_bench("playit-secret");
+        assert_eq!(layout.resolve_playit_secret().source(), PlayitSecretSource::Missing);
+
+        save_playit_secret_key(&layout, "deadbeef1234").unwrap();
+        assert_eq!(layout.resolve_playit_secret().source(), PlayitSecretSource::BenchKey);
+
+        fs::write(layout.playit_bench_secret_path(), "secret_key = \"abc\"\n").unwrap();
+        assert_eq!(layout.resolve_playit_secret().source(), PlayitSecretSource::BenchToml);
+
+        clear_playit_secret(&layout).unwrap();
+        assert!(!layout.playit_bench_secret_path().exists());
+        assert!(!layout.playit_key_file().exists());
+        let _ = fs::remove_dir_all(layout.root());
+    }
+
+    #[test]
+    fn parse_playit_logs_extracts_claim_and_addresses() {
+        let log = "INFO claim at https://playit.gg/claim/abc123def\nINFO tunnel running: example-host.gl.joinmc.link:25565, bedrock-host.at.ply.gg:19132\n";
+        let info = parse_playit_logs(log, "");
+        assert_eq!(info.claim_url.as_deref(), Some("https://playit.gg/claim/abc123def"));
+        assert_eq!(
+            info.addresses,
+            vec![
+                "example-host.gl.joinmc.link:25565".to_string(),
+                "bedrock-host.at.ply.gg:19132".to_string()
+            ]
+        );
+        assert!(info.is_connected);
+    }
+
+    #[test]
+    fn apply_proxy_stack_mode_updates_calcite_and_server_properties() {
+        let layout = temp_bench("proxy-mode");
+        fs::create_dir_all(layout.velocity_dir()).unwrap();
+        fs::write(layout.velocity_toml(), "[servers]\nlobby = \"127.0.0.1:25566\"\n").unwrap();
+        default_server_properties().save(&layout.server_properties()).unwrap();
+        fs::write(layout.calcite_properties(), "velocity-forwarding=true\n").unwrap();
+
+        apply_proxy_stack_mode(&layout, false).unwrap();
+        assert!(!load_proxy_stack_enabled(&layout));
+        let sprops = Properties::load(&layout.server_properties()).unwrap();
+        assert_eq!(sprops.get("server-ip"), Some("0.0.0.0"));
+        assert_eq!(sprops.get("server-port"), Some("25565"));
+        let cprops = Properties::load(&layout.calcite_properties()).unwrap();
+        assert_eq!(cprops.get("velocity-forwarding"), Some("false"));
+
+        apply_proxy_stack_mode(&layout, true).unwrap();
+        assert!(load_proxy_stack_enabled(&layout));
+        let sprops = Properties::load(&layout.server_properties()).unwrap();
+        assert_eq!(sprops.get("server-ip"), Some("127.0.0.1"));
+        assert_eq!(sprops.get("server-port"), Some("25566"));
+        let cprops = Properties::load(&layout.calcite_properties()).unwrap();
+        assert_eq!(cprops.get("velocity-forwarding"), Some("true"));
+
+        let _ = fs::remove_dir_all(layout.root());
+    }
+
+    #[test]
+    fn validate_move_destination_rejects_same_and_nested_paths() {
+        let from = Path::new(r"C:\Calcite\bench");
+        assert!(validate_move_destination(from, Path::new("")).is_err());
+        assert!(validate_move_destination(from, Path::new("relative")).is_err());
+        assert!(validate_move_destination(from, Path::new(r"C:\Calcite\bench")).is_err());
+        assert!(validate_move_destination(from, Path::new(r"C:\Calcite\bench\sub")).is_err());
+        assert!(validate_move_destination(from, Path::new(r"D:\CalciteServer\bench")).is_ok());
     }
 }

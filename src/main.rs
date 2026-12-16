@@ -2,6 +2,7 @@
 // stray console must never close the server window with it.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use calcite_server::backend;
@@ -45,6 +46,7 @@ enum Page {
     Console,
     Players,
     World,
+    Playit,
     Config,
     Logs,
 }
@@ -56,6 +58,7 @@ impl Page {
             Page::Console => "Console",
             Page::Players => "Players",
             Page::World => "World",
+            Page::Playit => "Playit.gg",
             Page::Config => "Config",
             Page::Logs => "Logs",
         }
@@ -67,6 +70,7 @@ impl Page {
             Page::Console => IconName::SquareTerminal,
             Page::Players => IconName::CircleUser,
             Page::World => IconName::Globe,
+            Page::Playit => IconName::Network,
             Page::Config => IconName::Settings,
             Page::Logs => IconName::FileText,
         }
@@ -328,6 +332,7 @@ enum ConfigControl {
 
 struct CalciteApp {
     state: BenchState,
+    app_icon: Arc<Image>,
     page: Page,
     sidebar_collapsed: bool,
     dark_mode: bool,
@@ -336,6 +341,8 @@ struct CalciteApp {
     // Inputs.
     command_input: Entity<InputState>,
     import_input: Entity<InputState>,
+    move_dest_input: Entity<InputState>,
+    playit_secret_input: Entity<InputState>,
     player_name_input: Entity<InputState>,
     player_search_input: Entity<InputState>,
     console_search_input: Entity<InputState>,
@@ -359,7 +366,11 @@ struct CalciteApp {
 
 impl CalciteApp {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let state = BenchState::new(backend::BenchLayout::new(backend::BenchLayout::default_root()));
+        let state = BenchState::new(backend::BenchLayout::load_or_default());
+        let app_icon = Arc::new(Image::from_bytes(
+            ImageFormat::Png,
+            include_bytes!("../assets/app-icon.png").to_vec(),
+        ));
 
         let make_input = |window: &mut Window,
                           cx: &mut Context<Self>,
@@ -382,6 +393,23 @@ impl CalciteApp {
             cx,
             "D:\\Movies\\calcite",
             "D:\\Movies\\calcite".to_string(),
+        );
+        let default_move_dest = backend::available_drives()
+            .into_iter()
+            .find(|d| !d.eq_ignore_ascii_case("C:"))
+            .map(|d| format!("{d}\\CalciteServer\\calcite-bench"))
+            .unwrap_or_else(|| "D:\\CalciteServer\\calcite-bench".to_string());
+        let move_dest_input = make_input(
+            window,
+            cx,
+            "D:\\CalciteServer\\calcite-bench",
+            default_move_dest,
+        );
+        let playit_secret_input = make_input(
+            window,
+            cx,
+            "Paste Playit.gg secret key from playit.gg/manage/agents…",
+            String::new(),
         );
         let player_name_input = make_input(window, cx, "Player name…", String::new());
         let player_search_input = make_input(window, cx, "Filter players…", String::new());
@@ -425,6 +453,7 @@ impl CalciteApp {
 
         let mut app = Self {
             state,
+            app_icon,
             page: Page::Overview,
             sidebar_collapsed: false,
             dark_mode: true,
@@ -432,6 +461,8 @@ impl CalciteApp {
             players_tab: PlayersTab::Online,
             command_input,
             import_input,
+            move_dest_input,
+            playit_secret_input,
             player_name_input,
             player_search_input,
             console_search_input,
@@ -476,6 +507,9 @@ impl CalciteApp {
                 if this.state.poll_metrics() {
                     changed = true;
                 }
+                if this.state.poll_playit() {
+                    changed = true;
+                }
                 if changed {
                     cx.notify();
                 }
@@ -495,11 +529,6 @@ impl CalciteApp {
         cx.notify();
     }
 
-    fn on_stop(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
-        self.state.stop();
-        cx.notify();
-    }
-
     fn on_restart(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.state.restart();
         cx.notify();
@@ -516,8 +545,88 @@ impl CalciteApp {
         cx.notify();
     }
 
+    fn on_tunnel_claim(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.state.start_tunnel_claim();
+        cx.notify();
+    }
+
     fn on_tunnel_stop(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.state.stop_tunnel();
+        cx.notify();
+    }
+
+    fn on_toggle_proxy_stack(&mut self, enabled: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.set_proxy_stack_enabled(enabled);
+        if let Some(err) = &self.state.error {
+            window.push_notification(Notification::error(err.clone()), cx);
+        } else {
+            let msg = if enabled {
+                "Turning on Velocity, Geyser & Playit.gg…"
+            } else {
+                "Turning off Velocity, Geyser & Playit.gg (Java-only direct mode)…"
+            };
+            window.push_notification(Notification::info(msg), cx);
+        }
+        cx.notify();
+    }
+
+    fn on_start_all(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.dismissed_error = None;
+        self.state.start_all();
+        cx.notify();
+    }
+
+    fn on_stop_all(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.state.stop_all();
+        cx.notify();
+    }
+
+    fn on_save_playit_key(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = self.playit_secret_input.read(cx).value().to_string();
+        match self.state.save_playit_secret_key(&key) {
+            Ok(()) => {
+                self.playit_secret_input.update(cx, |s, cx| {
+                    s.set_value("", window, cx);
+                });
+                window.push_notification(
+                    Notification::success("Saved Playit.gg secret key inside bench."),
+                    cx,
+                );
+            }
+            Err(err) => {
+                window.push_notification(Notification::error(err), cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn on_import_playit_local(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match self.state.import_playit_from_local_app_data() {
+            Ok(()) => {
+                window.push_notification(
+                    Notification::success("Imported playit.toml into the bench."),
+                    cx,
+                );
+            }
+            Err(err) => {
+                window.push_notification(Notification::error(err), cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn on_clear_playit_secret(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match self.state.clear_playit_secret() {
+            Ok(()) => {
+                window.push_notification(
+                    Notification::info("Cleared Playit.gg secret. Ready to claim again."),
+                    cx,
+                );
+            }
+            Err(err) => {
+                window.push_notification(Notification::error(err), cx);
+            }
+        }
         cx.notify();
     }
 
@@ -919,22 +1028,167 @@ impl CalciteApp {
         });
     }
 
+    fn on_move_bench_dialog(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let current_root = self.state.root_display();
+        let drives = backend::available_drives();
+        let input = self.move_dest_input.clone();
+        let view = cx.entity().clone();
+        let blocked = self.state.phase.is_running()
+            || self.state.phase.is_busy()
+            || self.state.tunnel_phase.is_active()
+            || self.state.tunnel_phase.is_busy();
+
+        window.open_dialog(cx, move |dialog, _, app| {
+            let input_for_ok = input.clone();
+            let view_for_ok = view.clone();
+            let drives_list = drives.clone();
+            let current = current_root.clone();
+
+            dialog
+                .centered()
+                .width(px(540.0))
+                .title("Move server files to another drive")
+                .child(
+                    v_flex()
+                        .w_full()
+                        .min_w_0()
+                        .gap_3()
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .whitespace_normal()
+                                .text_sm()
+                                .text_color(app.theme().muted_foreground)
+                                .child(
+                                    "Moves every server file (Calcite, Velocity, JDK 25, world, backups, logs, and Playit.gg) to the destination folder and removes the old copy to free disk space.",
+                                ),
+                        )
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .min_w_0()
+                                .gap_1()
+                                .p_2p5()
+                                .rounded(app.theme().radius)
+                                .border_1()
+                                .border_color(app.theme().border)
+                                .bg(app.theme().muted)
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(app.theme().muted_foreground)
+                                        .child("Current location"),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .whitespace_normal()
+                                        .font_family(app.theme().mono_font_family.clone())
+                                        .text_xs()
+                                        .child(current),
+                                ),
+                        )
+                        .when(!drives_list.is_empty(), |col| {
+                            let input_for_drives = input.clone();
+                            col.child(
+                                h_flex()
+                                    .w_full()
+                                    .flex_wrap()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(app.theme().muted_foreground)
+                                            .child("Quick pick drive:"),
+                                    )
+                                    .children(drives_list.into_iter().map(|drive| {
+                                        let inp = input_for_drives.clone();
+                                        let target = format!("{drive}\\CalciteServer\\calcite-bench");
+                                        Button::new(format!("pick-drive-{drive}"))
+                                            .label(drive)
+                                            .outline()
+                                            .xsmall()
+                                            .on_click(move |_, window, cx| {
+                                                inp.update(cx, |state, cx| {
+                                                    state.set_value(target.clone(), window, cx);
+                                                });
+                                            })
+                                    })),
+                            )
+                        })
+                        .child(Input::new(&input).w_full())
+                        .when(blocked, |col| {
+                            col.child(
+                                Alert::warning(
+                                    "move-stop-first",
+                                    "Stop the server and Playit.gg tunnel before moving files.",
+                                )
+                                .small(),
+                            )
+                        }),
+                )
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("move-cancel")
+                                .label("Cancel")
+                                .ghost()
+                                .on_click(|_, window: &mut Window, cx: &mut App| {
+                                    window.close_dialog(cx);
+                                }),
+                        )
+                        .child(
+                            Button::new("move-confirm")
+                                .label("Move files")
+                                .primary()
+                                .disabled(blocked)
+                                .on_click(move |_, window: &mut Window, cx: &mut App| {
+                                    let dest = input_for_ok.read(cx).value().to_string();
+                                    window.close_dialog(cx);
+                                    let _ = view_for_ok.update(cx, |this, cx| {
+                                        this.state.move_bench(dest);
+                                        if let Some(err) = &this.state.error {
+                                            window.push_notification(
+                                                Notification::error(err.clone()),
+                                                cx,
+                                            );
+                                        }
+                                        cx.notify();
+                                    });
+                                }),
+                        ),
+                )
+        });
+    }
+
     /// Open the Playit.gg setup guide dialog with proper text wrapping.
     fn on_playit_guide(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
         let tunnel = self.state.tunnel_phase;
-        let secret_present = backend::BenchLayout::playit_secret_path().is_file();
+        let secret_res = self.state.layout.resolve_playit_secret();
+        let has_secret = secret_res.is_configured();
+        let bench_secret_display = self
+            .state
+            .layout
+            .playit_bench_secret_path()
+            .display()
+            .to_string();
         let view = cx.entity().clone();
         window.open_dialog(cx, move |dialog, _, app| {
             let view_for_start = view.clone();
-            let has_secret = secret_present;
             let state_line = match tunnel {
                 TunnelPhase::NotInstalled => {
                     "The Playit.gg daemon (playitd.exe) is not installed yet."
                 }
                 TunnelPhase::NeedsClaim => {
-                    "The daemon is installed, but the agent is not claimed yet."
+                    "The daemon is installed, but no secret is configured yet. No administrator privilege is needed."
                 }
-                TunnelPhase::Stopped => "The agent is claimed and ready to start.",
+                TunnelPhase::Claiming => {
+                    "Waiting for you to open the claim link in your browser and approve the agent."
+                }
+                TunnelPhase::Stopped => "The agent is configured and ready to start.",
                 TunnelPhase::Running => "The tunnel is running.",
                 TunnelPhase::Failed => "The last tunnel attempt failed.",
                 TunnelPhase::Starting | TunnelPhase::Stopping => {
@@ -943,8 +1197,8 @@ impl CalciteApp {
             };
             dialog
                 .centered()
-                .width(px(520.0))
-                .title("Playit.gg tunnel setup")
+                .width(px(540.0))
+                .title("Playit.gg tunnel setup (no admin required)")
                 .child(
                     v_flex()
                         .w_full()
@@ -971,17 +1225,17 @@ impl CalciteApp {
                                 .bg(app.theme().muted)
                                 .child(steps_row(
                                     "1",
-                                    "Run Set up… if playitd.exe is missing, or install the Playit.gg desktop app.",
+                                    "Run Set up… if playitd.exe is missing.",
                                     app,
                                 ))
                                 .child(steps_row(
                                     "2",
-                                    "Run Playit once and visit playit.gg/claim in your browser to link the agent.",
+                                    "Click Claim in browser (or paste a secret key in the Playit.gg tab).",
                                     app,
                                 ))
                                 .child(steps_row(
                                     "3",
-                                    "Confirm the secret file exists at %LOCALAPPDATA%\\playit_gg\\playit.toml.",
+                                    "Secrets are stored inside your bench folder so %LOCALAPPDATA%\\playit_gg and admin rights are never needed.",
                                     app,
                                 ))
                                 .child(steps_row(
@@ -1019,10 +1273,12 @@ impl CalciteApp {
                                         } else {
                                             app.theme().warning
                                         })
-                                        .child(if has_secret {
-                                            "Secret file detected at %LOCALAPPDATA%\\playit_gg\\playit.toml"
+                                        .child(if let Some(path) = secret_res.display_path() {
+                                            format!("Secret ready at {path}")
                                         } else {
-                                            "Secret file not found yet at %LOCALAPPDATA%\\playit_gg\\playit.toml"
+                                            format!(
+                                                "No secret yet — will be saved to {bench_secret_display} without admin."
+                                            )
                                         }),
                                 ),
                         ),
@@ -1045,6 +1301,21 @@ impl CalciteApp {
                             )
                         })
                         .child(
+                            Button::new("playit-guide-tab")
+                                .label("Open Playit.gg tab")
+                                .outline()
+                                .on_click({
+                                    let view = view_for_start.clone();
+                                    move |_, window: &mut Window, cx: &mut App| {
+                                        window.close_dialog(cx);
+                                        let _ = view.update(cx, |this, cx| {
+                                            this.page = Page::Playit;
+                                            cx.notify();
+                                        });
+                                    }
+                                }),
+                        )
+                        .child(
                             Button::new("playit-guide-close")
                                 .label("Close")
                                 .ghost()
@@ -1052,6 +1323,22 @@ impl CalciteApp {
                                     window.close_dialog(cx);
                                 }),
                         )
+                        .when(!has_secret && tunnel != TunnelPhase::NotInstalled, |row| {
+                            let view = view_for_start.clone();
+                            row.child(
+                                Button::new("playit-guide-claim")
+                                    .label("Claim in browser")
+                                    .primary()
+                                    .on_click(move |_, window: &mut Window, cx: &mut App| {
+                                        window.close_dialog(cx);
+                                        let _ = view.update(cx, |this, cx| {
+                                            this.page = Page::Playit;
+                                            this.state.start_tunnel_claim();
+                                            cx.notify();
+                                        });
+                                    }),
+                            )
+                        })
                         .when(has_secret, |row| {
                             let view = view_for_start.clone();
                             row.child(
@@ -1463,7 +1750,10 @@ fn steps_row(step: &'static str, text: &'static str, app: &App) -> impl IntoElem
 // ---------------------------------------------------------------------------
 
 impl Render for CalciteApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.state.take_config_reloaded() {
+            self.config_controls = build_config_controls(&self.state, window, cx);
+        }
         let content = self.render_page(cx);
         let active_error = self
             .state
@@ -1490,10 +1780,16 @@ impl Render for CalciteApp {
                     .when(self.state.is_setting_up(), |root| {
                         root.child(self.render_setup_progress(cx))
                     })
-                    .when(!self.state.layout.is_ready(), |root| {
-                        let hint = missing_bench_hint(&self.state, cx).into_any_element();
-                        root.child(div().w_full().min_w_0().px_5().pt_3().child(hint))
-                    })
+                    .when(
+                        !self
+                            .state
+                            .layout
+                            .is_ready_for_mode(self.state.proxy_stack_enabled),
+                        |root| {
+                            let hint = missing_bench_hint(&self.state, cx).into_any_element();
+                            root.child(div().w_full().min_w_0().px_5().pt_3().child(hint))
+                        },
+                    )
                     .child(
                         div()
                             .flex_1()
@@ -1571,9 +1867,14 @@ impl CalciteApp {
                                 .justify_center()
                                 .size_8()
                                 .rounded(cx.theme().radius)
-                                .bg(cx.theme().primary.opacity(0.16))
-                                .text_color(cx.theme().primary)
-                                .child(Icon::new(IconName::Globe)),
+                                .overflow_hidden()
+                                .border_1()
+                                .border_color(cx.theme().border)
+                                .child(
+                                    img(self.app_icon.clone())
+                                        .size_full()
+                                        .object_fit(ObjectFit::Cover),
+                                ),
                         )
                         .child(
                             v_flex()
@@ -1592,7 +1893,11 @@ impl CalciteApp {
                                         .truncate()
                                         .text_xs()
                                         .text_color(cx.theme().muted_foreground)
-                                        .child("Calcite 26.3 · Velocity"),
+                                        .child(if self.state.proxy_stack_enabled {
+                                            "Calcite 26.3 · Velocity"
+                                        } else {
+                                            "Calcite 26.3 · Direct"
+                                        }),
                                 ),
                         ),
                 )
@@ -1748,7 +2053,8 @@ impl CalciteApp {
                             cx,
                         ))
                         .child(nav_item(Page::Players, Some(online), cx))
-                        .child(nav_item(Page::World, None, cx)),
+                        .child(nav_item(Page::World, None, cx))
+                        .child(nav_item(Page::Playit, None, cx)),
                 ),
             )
             .child(
@@ -1765,6 +2071,7 @@ impl CalciteApp {
         let tunnel = self.state.tunnel_phase;
         let (text, color) = match tunnel {
             TunnelPhase::Running => ("Tunnel on", cx.theme().success),
+            TunnelPhase::Claiming => ("Claiming…", cx.theme().info),
             TunnelPhase::Failed => ("Tunnel failed", cx.theme().danger),
             TunnelPhase::Starting | TunnelPhase::Stopping => ("Working…", cx.theme().info),
             TunnelPhase::NeedsClaim => ("Not claimed", cx.theme().warning),
@@ -1782,7 +2089,7 @@ impl CalciteApp {
 
     fn tunnel_button(&self, cx: &Context<Self>) -> impl IntoElement {
         let tunnel = self.state.tunnel_phase;
-        if tunnel.is_running() {
+        if tunnel.is_active() {
             Button::new("tunnel-stop")
                 .label("Stop")
                 .outline()
@@ -1798,10 +2105,13 @@ impl CalciteApp {
                 .into_any_element()
         } else {
             Button::new("tunnel-guide")
-                .label("Guide…")
+                .label("Setup")
                 .outline()
                 .xsmall()
-                .on_click(cx.listener(Self::on_playit_guide))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.page = Page::Playit;
+                    cx.notify();
+                }))
                 .into_any_element()
         }
     }
@@ -1815,16 +2125,26 @@ impl CalciteApp {
             Phase::Failed => ("Failed", cx.theme().danger),
             Phase::SettingUp | Phase::Starting | Phase::Stopping => ("Working…", cx.theme().info),
         };
-        let busy = phase.is_busy();
-        let ready = self.state.layout.is_ready();
+        let busy = phase.is_busy() || self.state.moving;
+        let proxy_enabled = self.state.proxy_stack_enabled;
+        let ready = self.state.layout.is_ready_for_mode(proxy_enabled);
         let running = phase.is_running();
-        let bind = self
-            .state
-            .velocity
-            .as_ref()
-            .and_then(|v| v.bind())
-            .unwrap_or("0.0.0.0:25565")
-            .to_string();
+        let bind = if proxy_enabled {
+            self.state
+                .velocity
+                .as_ref()
+                .and_then(|v| v.bind())
+                .unwrap_or("0.0.0.0:25565")
+                .to_string()
+        } else {
+            let ip = prop_or_velocity(&self.state, "server-ip");
+            let port = prop_or_velocity(&self.state, "server-port");
+            format!(
+                "{}:{}",
+                if ip.is_empty() { "0.0.0.0" } else { &ip },
+                if port.is_empty() { "25565" } else { &port }
+            )
+        };
         let (lag_count, _) = backend::lag_summary(&self.state.console);
 
         h_flex()
@@ -1858,9 +2178,9 @@ impl CalciteApp {
                             .xsmall()
                             .icon(IconName::Copy)
                             .label(bind.clone())
-                            .tooltip("Copy proxy address")
+                            .tooltip("Copy server address")
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.copy_text("proxy address", bind.clone(), window, cx);
+                                this.copy_text("server address", bind.clone(), window, cx);
                             })),
                     )
                     .when(lag_count > 0, |row| {
@@ -1884,6 +2204,17 @@ impl CalciteApp {
                     .flex_shrink_0()
                     .gap_2()
                     .items_center()
+                    .child(
+                        Switch::new("header-proxy-stack")
+                            .small()
+                            .label("Velocity/Geyser/Playit")
+                            .checked(proxy_enabled)
+                            .disabled(busy)
+                            .tooltip("Turn Velocity, Geyser/Floodgate, and Playit.gg on or off together")
+                            .on_change(cx.listener(|this, &checked, window, cx| {
+                                this.on_toggle_proxy_stack(checked, window, cx);
+                            })),
+                    )
                     .when(running, |row| {
                         row.child(
                             Button::new("header-save-all")
@@ -1893,6 +2224,17 @@ impl CalciteApp {
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.run_quick_command("save-all", window, cx);
                                 })),
+                        )
+                    })
+                    .when(proxy_enabled && !running && ready, |row| {
+                        row.child(
+                            Button::new("start-all")
+                                .label("Start all")
+                                .outline()
+                                .small()
+                                .disabled(busy)
+                                .tooltip("Start Calcite, Velocity/Geyser, and Playit.gg together")
+                                .on_click(cx.listener(Self::on_start_all)),
                         )
                     })
                     .child(
@@ -1915,12 +2257,16 @@ impl CalciteApp {
                     )
                     .child(
                         Button::new("stop")
-                            .label("Stop")
+                            .label(if self.state.tunnel_phase.is_active() {
+                                "Stop all"
+                            } else {
+                                "Stop"
+                            })
                             .icon(IconName::Square)
                             .danger()
                             .small()
-                            .disabled(!running || busy)
-                            .on_click(cx.listener(Self::on_stop)),
+                            .disabled((!running && !self.state.tunnel_phase.is_active()) || busy)
+                            .on_click(cx.listener(Self::on_stop_all)),
                     ),
             )
     }
@@ -1995,6 +2341,7 @@ impl CalciteApp {
             Page::Console => self.render_console(cx).into_any_element(),
             Page::Players => self.render_players(cx).into_any_element(),
             Page::World => self.render_world(cx).into_any_element(),
+            Page::Playit => self.render_playit(cx).into_any_element(),
             Page::Config => self.render_config(cx).into_any_element(),
             Page::Logs => self.render_logs(cx).into_any_element(),
         }
@@ -2007,8 +2354,10 @@ impl CalciteApp {
         label: &'static str,
         value: String,
         detail: String,
+        server_usage: Option<String>,
         pct: Option<f32>,
         history: Option<&MetricsHistory>,
+        footer_action: Option<AnyElement>,
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let bar_color = match pct {
@@ -2051,8 +2400,23 @@ impl CalciteApp {
                     .w_full(),
             )
             .child(muted(detail, cx).truncate());
+        if let Some(usage) = server_usage {
+            card = card.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .font_medium()
+                    .text_color(cx.theme().primary)
+                    .child(usage),
+            );
+        }
         if let Some(history) = history {
             card = card.child(sparkline(history, bar_color, cx));
+        }
+        if let Some(action) = footer_action {
+            card = card.child(action);
         }
         card
     }
@@ -2060,6 +2424,7 @@ impl CalciteApp {
     fn render_overview(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let phase = self.state.phase;
         let running = phase.is_running();
+        let proxy_enabled = self.state.proxy_stack_enabled;
         let online = self.state.players_online.len();
         let max_players = prop_or_velocity(&self.state, "max-players");
         let max_players_display = if max_players.is_empty() {
@@ -2083,6 +2448,15 @@ impl CalciteApp {
         let cpu_value = cpu_pct
             .map(|v| format!("{v:.0}%"))
             .unwrap_or_else(|| "—".to_string());
+        let calcite_cpu_line = if !running {
+            "Calcite server: stopped".to_string()
+        } else {
+            match (metrics.calcite_cpu_pct, metrics.velocity_cpu_pct) {
+                (Some(c), Some(v)) => format!("Calcite {c:.1}% · Velocity {v:.1}%"),
+                (Some(c), None) => format!("Calcite server: {c:.1}% CPU"),
+                _ => "Calcite server: sampling…".to_string(),
+            }
+        };
         let ram_value = metrics
             .ram_used_bytes
             .map(backend::format_bytes)
@@ -2092,6 +2466,19 @@ impl CalciteApp {
                 format!("{} of {}", backend::format_bytes(used), backend::format_bytes(total))
             }
             _ => "Sampling memory…".to_string(),
+        };
+        let calcite_ram_line = if !running {
+            "Calcite server: stopped".to_string()
+        } else {
+            match (metrics.calcite_ram_bytes, metrics.velocity_ram_bytes) {
+                (Some(c), Some(v)) => format!(
+                    "Calcite {} · Velocity {}",
+                    backend::format_bytes(c),
+                    backend::format_bytes(v)
+                ),
+                (Some(c), None) => format!("Calcite server: {}", backend::format_bytes(c)),
+                _ => "Calcite server: sampling…".to_string(),
+            }
         };
         let disk_value = match (metrics.disk_used_bytes, metrics.disk_total_bytes) {
             (Some(used), Some(total)) => {
@@ -2134,6 +2521,19 @@ impl CalciteApp {
                         h_flex()
                             .gap_2()
                             .items_center()
+                            .child(pill(
+                                if proxy_enabled {
+                                    "Velocity + Geyser + Playit ON"
+                                } else {
+                                    "Java Direct Mode"
+                                },
+                                if proxy_enabled {
+                                    cx.theme().info
+                                } else {
+                                    cx.theme().muted_foreground
+                                },
+                                cx,
+                            ))
                             .child(pill(phase.label(), phase_color(phase, cx), cx)),
                         cx,
                     ))
@@ -2149,8 +2549,10 @@ impl CalciteApp {
                                 "CPU",
                                 cpu_value,
                                 "Machine-wide processor load".to_string(),
+                                Some(calcite_cpu_line),
                                 cpu_pct,
                                 Some(&cpu_history),
+                                None,
                                 cx,
                             ))
                             .child(self.metric_card(
@@ -2159,8 +2561,10 @@ impl CalciteApp {
                                 "Memory",
                                 ram_value,
                                 ram_detail,
+                                Some(calcite_ram_line),
                                 ram_pct,
                                 Some(&ram_history),
+                                None,
                                 cx,
                             ))
                             .child(self.metric_card(
@@ -2169,8 +2573,23 @@ impl CalciteApp {
                                 "Storage",
                                 disk_value,
                                 disk_detail,
+                                Some(self.state.root_display()),
                                 disk_pct,
                                 None,
+                                Some(
+                                    h_flex()
+                                        .w_full()
+                                        .pt_1()
+                                        .child(
+                                            Button::new("overview-move-drive")
+                                                .label("Move to another drive…")
+                                                .outline()
+                                                .xsmall()
+                                                .disabled(self.state.phase.is_busy() || self.state.moving)
+                                                .on_click(cx.listener(Self::on_move_bench_dialog)),
+                                        )
+                                        .into_any_element(),
+                                ),
                                 cx,
                             )),
                     )
@@ -2188,7 +2607,7 @@ impl CalciteApp {
                                     .child(
                                         v_flex()
                                             .w_full()
-                                            .min_w_0()
+                                             .min_w_0()
                                             .gap_2()
                                             .child(
                                                 h_flex()
@@ -2208,6 +2627,71 @@ impl CalciteApp {
                                                 cx,
                                             ))
                                             .child(detail_row("MOTD", motd, cx))
+                                            .when(proxy_enabled, |col| {
+                                                let bind_copy = proxy_bind.clone();
+                                                col.child(
+                                                    h_flex()
+                                                        .w_full()
+                                                        .min_w_0()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .gap_2()
+                                                        .py_0p5()
+                                                        .child(muted("Velocity proxy", cx))
+                                                        .child(
+                                                            h_flex()
+                                                                .min_w_0()
+                                                                .gap_1()
+                                                                .items_center()
+                                                                .child(
+                                                                    div()
+                                                                        .min_w_0()
+                                                                        .truncate()
+                                                                        .text_sm()
+                                                                        .font_family(
+                                                                            cx.theme()
+                                                                                .mono_font_family
+                                                                                .clone(),
+                                                                        )
+                                                                        .child(proxy_bind.clone()),
+                                                                )
+                                                                .child(
+                                                                    Button::new("copy-proxy-bind")
+                                                                        .ghost()
+                                                                        .xsmall()
+                                                                        .icon(IconName::Copy)
+                                                                        .tooltip("Copy proxy bind")
+                                                                        .on_click(cx.listener(
+                                                                            move |this, _, window, cx| {
+                                                                                this.copy_text(
+                                                                                    "proxy bind",
+                                                                                    bind_copy.clone(),
+                                                                                    window,
+                                                                                    cx,
+                                                                                );
+                                                                            },
+                                                                        )),
+                                                                ),
+                                                        ),
+                                                )
+                                            })
+                                            .child(detail_row(
+                                                if proxy_enabled {
+                                                    "Calcite backend"
+                                                } else {
+                                                    "Calcite direct"
+                                                },
+                                                if proxy_enabled {
+                                                    lobby_target
+                                                } else {
+                                                    format!(
+                                                        "{}:{}",
+                                                        prop_or_velocity(&self.state, "server-ip"),
+                                                        prop_or_velocity(&self.state, "server-port")
+                                                    )
+                                                },
+                                                cx,
+                                            ))
                                             .child(
                                                 h_flex()
                                                     .w_full()
@@ -2215,45 +2699,18 @@ impl CalciteApp {
                                                     .items_center()
                                                     .justify_between()
                                                     .gap_2()
-                                                    .py_0p5()
-                                                    .child(muted("Velocity proxy", cx))
+                                                    .pt_1()
+                                                    .child(muted("Velocity / Geyser / Playit.gg", cx))
                                                     .child(
-                                                        h_flex()
-                                                            .min_w_0()
-                                                            .gap_1()
-                                                            .items_center()
-                                                            .child(
-                                                                div()
-                                                                    .min_w_0()
-                                                                    .truncate()
-                                                                    .text_sm()
-                                                                    .font_family(
-                                                                        cx.theme()
-                                                                            .mono_font_family
-                                                                            .clone(),
-                                                                    )
-                                                                    .child(proxy_bind.clone()),
-                                                            )
-                                                            .child(
-                                                                Button::new("copy-proxy-bind")
-                                                                    .ghost()
-                                                                    .xsmall()
-                                                                    .icon(IconName::Copy)
-                                                                    .tooltip("Copy proxy bind")
-                                                                    .on_click(cx.listener(
-                                                                        move |this, _, window, cx| {
-                                                                            this.copy_text(
-                                                                                "proxy bind",
-                                                                                proxy_bind.clone(),
-                                                                                window,
-                                                                                cx,
-                                                                            );
-                                                                        },
-                                                                    )),
-                                                            ),
+                                                        Switch::new("overview-proxy-stack")
+                                                            .small()
+                                                            .checked(proxy_enabled)
+                                                            .disabled(phase.is_busy() || self.state.moving)
+                                                            .on_change(cx.listener(|this, &checked, window, cx| {
+                                                                this.on_toggle_proxy_stack(checked, window, cx);
+                                                            })),
                                                     ),
                                             )
-                                            .child(detail_row("Calcite backend", lobby_target, cx))
                                             .when_some(last_lag, |col, lag| {
                                                 col.child(
                                                     div()
@@ -2330,6 +2787,14 @@ impl CalciteApp {
                                     .child(
                                         h_flex()
                                             .gap_2()
+                                            .child(
+                                                Button::new("components-move")
+                                                    .label("Move drive…")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .disabled(self.state.phase.is_busy() || self.state.moving)
+                                                    .on_click(cx.listener(Self::on_move_bench_dialog)),
+                                            )
                                             .child(
                                                 Button::new("components-setup")
                                                     .label("Set up / Repair…")
@@ -2415,6 +2880,7 @@ impl CalciteApp {
         let tunnel = self.state.tunnel_phase;
         let (tone, status) = match tunnel {
             TunnelPhase::Running => (cx.theme().success, "Running"),
+            TunnelPhase::Claiming => (cx.theme().info, "Claiming"),
             TunnelPhase::Stopped => (cx.theme().muted_foreground, "Stopped"),
             TunnelPhase::NotInstalled => (cx.theme().warning, "Not installed"),
             TunnelPhase::NeedsClaim => (cx.theme().warning, "Not claimed"),
@@ -2423,13 +2889,16 @@ impl CalciteApp {
         };
         let hint = match tunnel {
             TunnelPhase::NeedsClaim => Some(
-                "Claim the Playit.gg agent at playit.gg/claim (or run Playit once) so %LOCALAPPDATA%\\playit_gg\\playit.toml is created.",
+                "No admin rights needed: click Claim in browser or open the Playit.gg tab to paste a secret key.",
             ),
+            TunnelPhase::Claiming => {
+                Some("Open the claim link in the Playit.gg tab to approve this agent.")
+            }
             TunnelPhase::NotInstalled => {
                 Some("Run Set up… to download playitd.exe into the bench.")
             }
             TunnelPhase::Stopped => {
-                Some("Agent secret is claimed. Start the tunnel so external players can connect.")
+                Some("Agent secret is saved in your bench. Start the tunnel so external players can connect.")
             }
             TunnelPhase::Running => {
                 Some("Tunnel daemon is forwarding external traffic to your Velocity proxy.")
@@ -2437,6 +2906,7 @@ impl CalciteApp {
             _ => None,
         };
         let error = self.state.tunnel_error.clone();
+        let first_addr = self.state.playit_info.addresses.first().cloned();
         panel(cx)
             .flex_1()
             .min_w_0()
@@ -2459,6 +2929,41 @@ impl CalciteApp {
                         muted("Public tunnel for players outside your local network.", cx)
                             .whitespace_normal(),
                     )
+                    .when_some(first_addr, |col, addr| {
+                        let addr_copy = addr.clone();
+                        col.child(
+                            h_flex()
+                                .w_full()
+                                .min_w_0()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .text_sm()
+                                        .text_color(cx.theme().success)
+                                        .child(addr),
+                                )
+                                .child(
+                                    Button::new("overview-copy-playit-addr")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::Copy)
+                                        .tooltip("Copy Playit address")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.copy_text(
+                                                "Playit address",
+                                                addr_copy.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                ),
+                        )
+                    })
                     .when_some(hint, |column, hint| {
                         column.child(muted(hint, cx).whitespace_normal())
                     })
@@ -2481,19 +2986,38 @@ impl CalciteApp {
                     .gap_2()
                     .pt_2()
                     .child(
-                        Button::new("playit-guide-2")
-                            .label("Setup guide…")
+                        Button::new("playit-open-tab")
+                            .label("Playit.gg tab")
                             .outline()
+                            .small()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.page = Page::Playit;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("playit-guide-2")
+                            .label("Guide…")
+                            .ghost()
                             .small()
                             .on_click(cx.listener(Self::on_playit_guide)),
                     )
-                    .when(tunnel.is_running(), |row| {
+                    .when(tunnel.is_active(), |row| {
                         row.child(
                             Button::new("tunnel-stop-2")
                                 .label("Stop tunnel")
                                 .danger()
                                 .small()
                                 .on_click(cx.listener(Self::on_tunnel_stop)),
+                        )
+                    })
+                    .when(tunnel == TunnelPhase::NeedsClaim, |row| {
+                        row.child(
+                            Button::new("tunnel-claim-2")
+                                .label("Claim in browser")
+                                .primary()
+                                .small()
+                                .on_click(cx.listener(Self::on_tunnel_claim)),
                         )
                     })
                     .when(
@@ -2507,6 +3031,478 @@ impl CalciteApp {
                                     .on_click(cx.listener(Self::on_tunnel_start)),
                             )
                         },
+                    ),
+            )
+    }
+
+    fn render_playit(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let tunnel = self.state.tunnel_phase;
+        let proxy_enabled = self.state.proxy_stack_enabled;
+        let info = self.state.playit_info.clone();
+        let has_playit_bin = self.state.layout.has_playit();
+        let secret_source = self.state.playit_secret_source;
+        let secret_path = self.state.playit_secret_path.clone();
+        let bench_secret_target = self
+            .state
+            .layout
+            .playit_bench_secret_path()
+            .display()
+            .to_string();
+        let legacy_readable = backend::BenchLayout::playit_secret_path().is_file();
+
+        let (tone, status_label) = match tunnel {
+            TunnelPhase::Running => (cx.theme().success, "Running"),
+            TunnelPhase::Claiming => (cx.theme().info, "Waiting for browser claim"),
+            TunnelPhase::Stopped => (cx.theme().muted_foreground, "Stopped"),
+            TunnelPhase::NotInstalled => (cx.theme().warning, "Not installed"),
+            TunnelPhase::NeedsClaim => (cx.theme().warning, "Not claimed"),
+            TunnelPhase::Failed => (cx.theme().danger, "Failed"),
+            TunnelPhase::Starting | TunnelPhase::Stopping => (cx.theme().info, "Working…"),
+        };
+        let source_label = match secret_source {
+            backend::PlayitSecretSource::BenchToml => "Bench playit.toml (no admin)",
+            backend::PlayitSecretSource::BenchKey => "Bench secret.key (no admin)",
+            backend::PlayitSecretSource::LocalAppData => "%LOCALAPPDATA%\\playit_gg\\playit.toml",
+            backend::PlayitSecretSource::Missing => "Not configured yet",
+        };
+
+        let proxy_bind = prop_or_velocity(&self.state, "velocity-bind");
+        let lobby_target = prop_or_velocity(&self.state, "velocity-lobby");
+        let playit_logs_dir = self.state.layout.logs_dir();
+
+        div()
+            .id("playit-scroll")
+            .size_full()
+            .overflow_y_scrollbar()
+            .child(
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_4()
+                    .p_5()
+                    .child(page_header(
+                        "Playit.gg",
+                        "Tunnel connection details, no-admin secret setup, and live tunnel status",
+                        h_flex()
+                            .gap_2()
+                            .flex_wrap()
+                            .items_center()
+                            .child(pill(status_label, tone, cx))
+                            .when(tunnel.is_active(), |row| {
+                                row.child(
+                                    Button::new("playit-page-stop")
+                                        .label("Stop tunnel")
+                                        .danger()
+                                        .small()
+                                        .on_click(cx.listener(Self::on_tunnel_stop)),
+                                )
+                            })
+                            .when(
+                                has_playit_bin
+                                    && matches!(
+                                        tunnel,
+                                        TunnelPhase::Stopped | TunnelPhase::Failed
+                                    ),
+                                |row| {
+                                    row.child(
+                                        Button::new("playit-page-start")
+                                            .label("Start tunnel")
+                                            .primary()
+                                            .small()
+                                            .on_click(cx.listener(Self::on_tunnel_start)),
+                                    )
+                                },
+                            )
+                            .when(has_playit_bin && !tunnel.is_active(), |row| {
+                                row.child(
+                                    Button::new("playit-page-claim")
+                                        .label("Claim in browser")
+                                        .outline()
+                                        .small()
+                                        .on_click(cx.listener(Self::on_tunnel_claim)),
+                                )
+                            }),
+                        cx,
+                    ))
+                    .when(!has_playit_bin, |col| {
+                        col.child(
+                            Alert::warning(
+                                "playit-missing-bin",
+                                "playitd.exe is not installed in the bench yet. Click Set up… to download it.",
+                            )
+                            .small(),
+                        )
+                    })
+                    .when(!proxy_enabled, |col| {
+                        col.child(
+                            Alert::info(
+                                "playit-stack-off",
+                                "Velocity, Geyser & Playit.gg are currently turned off (Java direct mode). Toggle the stack switch below or in the header to re-enable.",
+                            )
+                            .small(),
+                        )
+                    })
+                    .when_some(self.state.tunnel_error.clone(), |col, err| {
+                        col.child(Alert::error("playit-page-error", err).small())
+                    })
+                    .when_some(info.claim_url.clone(), |col, url| {
+                        let url_open = url.clone();
+                        let url_copy = url.clone();
+                        col.child(
+                            panel(cx)
+                                .border_color(cx.theme().info.opacity(0.5))
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .min_w_0()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_3()
+                                        .flex_wrap()
+                                        .child(
+                                            v_flex()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .font_semibold()
+                                                        .child("Claim your Playit.gg agent"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .font_family(
+                                                            cx.theme().mono_font_family.clone(),
+                                                        )
+                                                        .text_sm()
+                                                        .text_color(cx.theme().info)
+                                                        .child(url),
+                                                ),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .flex_shrink_0()
+                                                .gap_2()
+                                                .child(
+                                                    Button::new("playit-open-claim-url")
+                                                        .label("Open claim link")
+                                                        .icon(IconName::ExternalLink)
+                                                        .primary()
+                                                        .small()
+                                                        .on_click(move |_, _, cx| {
+                                                            cx.open_url(&url_open);
+                                                        }),
+                                                )
+                                                .child(
+                                                    Button::new("playit-copy-claim-url")
+                                                        .label("Copy URL")
+                                                        .icon(IconName::Copy)
+                                                        .outline()
+                                                        .small()
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.copy_text(
+                                                                    "claim URL",
+                                                                    url_copy.clone(),
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                ),
+                                        ),
+                                ),
+                        )
+                    })
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .gap_4()
+                            .items_stretch()
+                            .child(
+                                panel(cx)
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .font_semibold()
+                                                    .child("Connection details"),
+                                            )
+                                            .child(pill(
+                                                if info.is_connected && tunnel.is_running() {
+                                                    "Connected"
+                                                } else {
+                                                    status_label
+                                                },
+                                                tone,
+                                                cx,
+                                            )),
+                                    )
+                                    .when(info.addresses.is_empty(), |col| {
+                                        col.child(
+                                            muted(
+                                                if tunnel.is_running() {
+                                                    "Tunnel is running. Create/view your Minecraft Java & Bedrock tunnels at playit.gg/manage/agents — discovered addresses from playit.log appear here."
+                                                } else {
+                                                    "Start the tunnel to view live Playit.gg tunnel addresses from playit.log."
+                                                },
+                                                cx,
+                                            )
+                                            .whitespace_normal(),
+                                        )
+                                    })
+                                    .children(info.addresses.iter().enumerate().map(
+                                        |(ix, addr)| {
+                                            let copy_val = addr.clone();
+                                            h_flex()
+                                                .w_full()
+                                                .min_w_0()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_2()
+                                                .py_1()
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .font_family(
+                                                            cx.theme().mono_font_family.clone(),
+                                                        )
+                                                        .text_sm()
+                                                        .text_color(cx.theme().success)
+                                                        .child(addr.clone()),
+                                                )
+                                                .child(
+                                                    Button::new(("copy-playit-addr", ix))
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .icon(IconName::Copy)
+                                                        .tooltip("Copy tunnel address")
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.copy_text(
+                                                                    "tunnel address",
+                                                                    copy_val.clone(),
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                )
+                                        },
+                                    ))
+                                    .child(Separator::horizontal().color(cx.theme().border))
+                                    .child(detail_row(
+                                        "Velocity Java proxy",
+                                        proxy_bind,
+                                        cx,
+                                    ))
+                                    .child(detail_row(
+                                        "Geyser Bedrock UDP",
+                                        if proxy_enabled {
+                                            "0.0.0.0:19132 (via Velocity)".to_string()
+                                        } else {
+                                            "Off (Java-only mode)".to_string()
+                                        },
+                                        cx,
+                                    ))
+                                    .child(detail_row("Calcite backend", lobby_target, cx))
+                                    .when_some(info.last_status, |col, status| {
+                                        col.child(
+                                            muted(format!("Status: {status}"), cx)
+                                                .whitespace_normal(),
+                                        )
+                                    })
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .flex_wrap()
+                                            .gap_2()
+                                            .pt_2()
+                                            .child(
+                                                Button::new("playit-open-dashboard")
+                                                    .label("Open playit.gg dashboard")
+                                                    .icon(IconName::ExternalLink)
+                                                    .outline()
+                                                    .small()
+                                                    .on_click(|_, _, cx| {
+                                                        cx.open_url("https://playit.gg/manage/agents");
+                                                    }),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                panel(cx)
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .font_semibold()
+                                                    .child("Secret & stack control"),
+                                            )
+                                            .child(muted("No admin required", cx)),
+                                    )
+                                    .child(detail_row(
+                                        "Secret source",
+                                        source_label.to_string(),
+                                        cx,
+                                    ))
+                                    .child(detail_row(
+                                        "Stored path",
+                                        secret_path.unwrap_or(bench_secret_target),
+                                        cx,
+                                    ))
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .min_w_0()
+                                            .gap_2()
+                                            .items_center()
+                                            .pt_1()
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .child(
+                                                        Input::new(&self.playit_secret_input)
+                                                            .small()
+                                                            .w_full(),
+                                                    ),
+                                            )
+                                            .child(
+                                                Button::new("save-playit-key")
+                                                    .label("Save key")
+                                                    .primary()
+                                                    .small()
+                                                    .on_click(cx.listener(
+                                                        Self::on_save_playit_key,
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .flex_wrap()
+                                            .gap_2()
+                                            .child(
+                                                Button::new("import-playit-local")
+                                                    .label("Import from %LOCALAPPDATA%")
+                                                    .outline()
+                                                    .xsmall()
+                                                    .disabled(!legacy_readable)
+                                                    .on_click(cx.listener(
+                                                        Self::on_import_playit_local,
+                                                    )),
+                                            )
+                                            .child(
+                                                Button::new("clear-playit-secret")
+                                                    .label("Reset secret")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .disabled(
+                                                        tunnel.is_active()
+                                                            || secret_source
+                                                                == backend::PlayitSecretSource::Missing,
+                                                    )
+                                                    .on_click(cx.listener(
+                                                        Self::on_clear_playit_secret,
+                                                    )),
+                                            ),
+                                    )
+                                    .child(Separator::horizontal().color(cx.theme().border))
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .min_w_0()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_3()
+                                            .child(
+                                                v_flex()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .gap_0p5()
+                                                    .child(
+                                                        div()
+                                                            .text_sm()
+                                                            .font_medium()
+                                                            .child("Velocity, Geyser & Playit.gg stack"),
+                                                    )
+                                                    .child(
+                                                        muted(
+                                                            "Turn off when no Bedrock players are online to run Calcite directly on :25565.",
+                                                            cx,
+                                                        )
+                                                        .whitespace_normal(),
+                                                    ),
+                                            )
+                                            .child(
+                                                Switch::new("playit-page-proxy-stack")
+                                                    .checked(proxy_enabled)
+                                                    .disabled(self.state.phase.is_busy() || self.state.moving)
+                                                    .on_change(cx.listener(|this, &checked, window, cx| {
+                                                        this.on_toggle_proxy_stack(checked, window, cx);
+                                                    })),
+                                            ),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        panel(cx)
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(div().font_semibold().child("Playit.gg log"))
+                                    .child(
+                                        Button::new("playit-open-logs-dir")
+                                            .label("Logs folder")
+                                            .icon(IconName::FolderOpen)
+                                            .ghost()
+                                            .xsmall()
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                let _ = std::fs::create_dir_all(&playit_logs_dir);
+                                                this.open_folder(
+                                                    playit_logs_dir.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .p_3()
+                                    .rounded(cx.theme().radius)
+                                    .border_1()
+                                    .border_color(cx.theme().border)
+                                    .bg(cx.theme().muted)
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_xs()
+                                    .whitespace_normal()
+                                    .child(if info.log_tail.is_empty() {
+                                        "No Playit.gg log output yet. Click Claim in browser or Start tunnel.".to_string()
+                                    } else {
+                                        info.log_tail
+                                    }),
+                            ),
                     ),
             )
     }
@@ -3905,6 +4901,7 @@ impl CalciteApp {
         }
 
         if show_appearance {
+            scroll_body = scroll_body.child(self.render_storage_location_section(cx));
             scroll_body = scroll_body.child(self.render_appearance_section(cx));
         }
 
@@ -4072,6 +5069,53 @@ impl CalciteApp {
                     .overflow_y_scrollbar()
                     .pr_2()
                     .child(scroll_body),
+            )
+    }
+
+    fn render_storage_location_section(&self, cx: &Context<Self>) -> impl IntoElement {
+        let root_path = self.state.root_display();
+        let root_open = self.state.layout.root().to_path_buf();
+        let busy = self.state.phase.is_busy()
+            || self.state.phase.is_running()
+            || self.state.tunnel_phase.is_active()
+            || self.state.moving;
+        panel(cx)
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .child(div().font_semibold().child("Bench storage & drive location"))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new("cfg-open-bench-dir")
+                                    .label("Open folder")
+                                    .icon(IconName::FolderOpen)
+                                    .ghost()
+                                    .xsmall()
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.open_folder(root_open.clone(), window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("cfg-move-bench")
+                                    .label("Move to another drive…")
+                                    .outline()
+                                    .xsmall()
+                                    .disabled(busy)
+                                    .on_click(cx.listener(Self::on_move_bench_dialog)),
+                            ),
+                    ),
+            )
+            .child(detail_row("Current folder", root_path, cx))
+            .child(
+                muted(
+                    "Moves Calcite, Velocity, JDK 25, world, backups, logs, and Playit.gg files to another drive (such as D:) and deletes the old copy.",
+                    cx,
+                )
+                .whitespace_normal(),
             )
     }
 
