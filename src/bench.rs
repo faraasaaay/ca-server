@@ -9,9 +9,43 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use crate::backend::{
-    self, BenchComponent, BenchLayout, CachedPlayer, OnlinePlayer, Properties, RunningBench,
-    RunningPlayit, VelocityConfig,
+    self, BackupEntry, BenchComponent, BenchLayout, CachedPlayer, OnlinePlayer, Properties,
+    RunningBench, RunningPlayit, VelocityConfig, WorldDetails,
 };
+use crate::metrics::{MetricsHistory, MetricsSampler, SysMetrics};
+
+/// Player-management commands sent to Calcite's console.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlayerAction {
+    Kick,
+    Ban,
+    Pardon,
+    Op,
+    Deop,
+    WhitelistAdd,
+    WhitelistRemove,
+}
+
+impl PlayerAction {
+    /// The console command word(s) for this action.
+    pub fn command(self) -> &'static str {
+        match self {
+            PlayerAction::Kick => "kick",
+            PlayerAction::Ban => "ban",
+            PlayerAction::Pardon => "pardon",
+            PlayerAction::Op => "op",
+            PlayerAction::Deop => "deop",
+            PlayerAction::WhitelistAdd => "whitelist add",
+            PlayerAction::WhitelistRemove => "whitelist remove",
+        }
+    }
+}
+
+/// Reject empty names and control characters before they reach a command line.
+pub fn valid_player_name(name: &str) -> bool {
+    let name = name.trim();
+    !name.is_empty() && name.chars().all(|c| !c.is_control())
+}
 
 /// What the lifecycle workers report back to the UI.
 #[derive(Clone, Debug)]
@@ -134,8 +168,20 @@ pub struct BenchState {
     pub action_error: Option<String>,
     /// Short status note (e.g. "Backup saved").
     pub action_note: Option<String>,
+    /// Structured world details for the World page.
+    pub world_details: WorldDetails,
+    /// Backup archives with size and time.
+    pub backup_entries: Vec<BackupEntry>,
+    /// Latest system metrics sample.
+    pub sys_metrics: SysMetrics,
+    /// Recent CPU and RAM percentages for sparklines.
+    pub cpu_history: MetricsHistory,
+    pub ram_history: MetricsHistory,
+    /// True while a backup/restore worker is running.
+    pub backup_busy: bool,
     /// Result of the last background action (backup), drained on poll.
     action_result: Arc<Mutex<Option<Result<String, String>>>>,
+    metrics: MetricsSampler,
     bench: SharedBench,
     playit: SharedPlayit,
     setting_up: bool,
@@ -156,6 +202,7 @@ pub struct BenchState {
 impl BenchState {
     pub fn new(layout: BenchLayout) -> Self {
         let (sender, messages) = mpsc::channel();
+        let bench_root = layout.root().to_path_buf();
         let mut state = Self {
             layout,
             phase: Phase::NeedsSetup,
@@ -179,7 +226,14 @@ impl BenchState {
             log_text: Arc::<str>::from(""),
             action_error: None,
             action_note: None,
+            world_details: WorldDetails::default(),
+            backup_entries: Vec::new(),
+            sys_metrics: SysMetrics::default(),
+            cpu_history: MetricsHistory::new(30),
+            ram_history: MetricsHistory::new(30),
+            backup_busy: false,
             action_result: Arc::new(Mutex::new(None)),
+            metrics: MetricsSampler::start(&bench_root),
             bench: Arc::new(Mutex::new(None)),
             playit: Arc::new(Mutex::new(None)),
             setting_up: false,
@@ -247,15 +301,89 @@ impl BenchState {
             .iter()
             .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_string))
             .collect();
+        self.backup_entries = backend::list_backup_entries(&self.layout);
         self.refresh_world();
     }
 
-    /// Refresh the world size/timestamp (expensive folder walk, so it runs on
-    /// a slow cadence and after lifecycle changes).
+    /// Refresh the world details (expensive folder walk, so it runs on a slow
+    /// cadence and after lifecycle changes).
     pub fn refresh_world(&mut self) {
         let world = self.layout.calcite_dir().join("world");
         self.world_bytes = backend::dir_size(&world);
         self.world_modified = backend::dir_modified(&world);
+        self.world_details = backend::inspect_world(&self.layout);
+    }
+
+    /// Poll the system metrics sampler. Returns true when a newer sample
+    /// arrived (so the view only notifies when something changed).
+    pub fn poll_metrics(&mut self) -> bool {
+        let sample = self.metrics.latest();
+        let Some(sampled_at) = sample.sampled_at else {
+            return false;
+        };
+        if self.sys_metrics.sampled_at == Some(sampled_at) {
+            return false;
+        }
+        if let Some(cpu) = sample.cpu_pct {
+            self.cpu_history.push(cpu);
+        }
+        if let Some(ram) = sample.ram_pct() {
+            self.ram_history.push(ram);
+        }
+        self.sys_metrics = sample;
+        true
+    }
+
+    /// Clear the console logs (and Calcite's own log when the server is
+    /// stopped).
+    pub fn clear_console(&mut self) {
+        match backend::clear_calcite_log(&self.layout, self.phase.is_running()) {
+            Ok(note) => {
+                self.console = Arc::from("");
+                self.last_players_parse = 0;
+                self.last_log_stat = None;
+                self.players_online.clear();
+                self.action_error = None;
+                self.action_note = Some(note);
+            }
+            Err(message) => {
+                self.action_note = None;
+                self.action_error = Some(message);
+            }
+        }
+    }
+
+    /// Run a player-management command against `player` if the name is valid.
+    pub fn run_player_command(&mut self, action: PlayerAction, player: &str) {
+        if !valid_player_name(player) {
+            self.action_error = Some("Enter a valid player name.".into());
+            return;
+        }
+        self.send_command(&format!("{} {}", action.command(), player.trim()));
+    }
+
+    /// Restore a backup in a worker so the UI stays responsive.
+    pub fn restore_backup(&mut self, name: String) {
+        if self.backup_busy {
+            return;
+        }
+        if self.phase.is_running() {
+            self.action_error = Some("Stop the server before restoring a backup.".into());
+            return;
+        }
+        if let Err(message) = backend::resolve_backup(&self.layout, &name) {
+            self.action_error = Some(message);
+            return;
+        }
+        self.backup_busy = true;
+        self.action_error = None;
+        self.action_note = Some(format!("Restoring {name}…"));
+        let layout = self.layout.clone();
+        let slot = Arc::clone(&self.action_result);
+        thread::spawn(move || {
+            let result = backend::restore_backup(&layout, &name, false);
+            *slot.lock().expect("action slot") = Some(result);
+        });
     }
 
     /// Read the console tail and derived player list. Cheap enough for a
@@ -280,6 +408,13 @@ impl BenchState {
                 self.players_online = backend::parse_online_players(&self.console);
                 self.last_players_parse = self.console.len();
             }
+            // Player-management commands rewrite ops.json / whitelist.json;
+            // the files are tiny, so refresh them whenever the log changes.
+            self.ops = backend::ops(&self.layout);
+            self.whitelist = backend::whitelist(&self.layout);
+            self.players_known = std::fs::read_to_string(self.layout.usercache())
+                .map(|text| backend::parse_usercache(&text))
+                .unwrap_or_default();
         }
     }
 
@@ -482,36 +617,44 @@ impl BenchState {
     /// Zip the world folder into the backups folder. Runs in a worker because
     /// the world can be large; the result arrives as an action note/error.
     pub fn backup_world(&mut self) {
+        if self.backup_busy {
+            return;
+        }
+        self.backup_busy = true;
         self.action_error = None;
         self.action_note = Some("Backing up the world…".into());
         let layout = self.layout.clone();
         let slot = Arc::clone(&self.action_result);
         thread::spawn(move || {
             let result = backend::backup_world(&layout).map(|archive| {
-                archive
+                let name = archive
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or("backup")
-                    .to_string()
+                    .to_string();
+                format!("Backup saved: {name}")
             });
             *slot.lock().expect("action slot") = Some(result);
         });
     }
 
-    /// Drain a finished background action (backup) result, if any.
+    /// Drain a finished background action (backup/restore) result, if any.
     pub fn poll_action(&mut self) -> bool {
         let Some(result) = self.action_result.lock().expect("action slot").take() else {
             return false;
         };
+        self.backup_busy = false;
         match result {
-            Ok(name) => {
+            Ok(note) => {
                 self.action_error = None;
-                self.action_note = Some(format!("Backup saved: {name}"));
+                self.action_note = Some(note);
                 self.refresh_backups();
+                self.refresh_world();
             }
             Err(message) => {
                 self.action_error = Some(message);
                 self.action_note = None;
+                self.refresh_backups();
             }
         }
         true
@@ -523,6 +666,7 @@ impl BenchState {
             .iter()
             .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_string))
             .collect();
+        self.backup_entries = backend::list_backup_entries(&self.layout);
     }
 
     /// Select a log file on the Logs page and read its tail.
@@ -651,24 +795,74 @@ impl BenchState {
 
     /// Write a set of `server.properties` keys and the Velocity bind address.
     pub fn save_server_properties(&mut self, updates: &[(String, String)]) -> Result<(), String> {
+        let is_velocity = |key: &str| key.starts_with("velocity-");
+        // Remember the old Calcite port to keep Velocity's lobby in sync when
+        // the server port changes.
+        let old_port = self
+            .server_properties
+            .as_ref()
+            .and_then(|props| props.get("server-port"))
+            .map(str::to_string);
+
         if self.layout.server_properties().is_file() {
             let mut props =
                 Properties::load(&self.layout.server_properties()).map_err(|e| e.to_string())?;
             for (key, value) in updates {
-                props.set(key, value.clone());
+                if !is_velocity(key) {
+                    props.set(key, value.clone());
+                }
             }
             props
                 .save(&self.layout.server_properties())
                 .map_err(|e| e.to_string())?;
         }
-        if let Some((_, bind)) = updates.iter().find(|(key, _)| key == "velocity-bind") {
-            if self.layout.velocity_toml().is_file() {
-                let text = std::fs::read_to_string(self.layout.velocity_toml())
-                    .map_err(|e| e.to_string())?;
-                let updated = VelocityConfig::with_bind(&text, bind);
-                std::fs::write(self.layout.velocity_toml(), updated)
-                    .map_err(|e| e.to_string())?;
+
+        if self.layout.velocity_toml().is_file() {
+            let mut text = std::fs::read_to_string(self.layout.velocity_toml())
+                .map_err(|e| e.to_string())?;
+            for (key, value) in updates {
+                match key.as_str() {
+                    "velocity-bind" => text = VelocityConfig::with_bind(&text, value),
+                    "velocity-online-mode" => {
+                        text = VelocityConfig::with_raw_value(&text, "online-mode", value)
+                    }
+                    "velocity-player-info-forwarding-mode" => {
+                        text = VelocityConfig::with_value(
+                            &text,
+                            "player-info-forwarding-mode",
+                            value,
+                        )
+                    }
+                    "velocity-forwarding-secret-file" => {
+                        text = VelocityConfig::with_value(&text, "forwarding-secret-file", value)
+                    }
+                    "velocity-lobby" => text = VelocityConfig::with_server(&text, "lobby", value),
+                    "velocity-try" => {
+                        text = VelocityConfig::with_raw_server(
+                            &text,
+                            "try",
+                            &backend::toml_string_array(value),
+                        )
+                    }
+                    _ => {}
+                }
             }
+            // Port sync: if server-port changed and Velocity's lobby still
+            // targets `127.0.0.1:<old_port>`, move it to the new port.
+            if let (Some(old), Some((_, new_port))) = (
+                old_port.as_deref(),
+                updates.iter().find(|(key, _)| key == "server-port"),
+            ) {
+                if old != new_port {
+                    let old_lobby = format!("127.0.0.1:{old}");
+                    let new_lobby = format!("127.0.0.1:{}", new_port.trim());
+                    let config = VelocityConfig::parse(&text);
+                    if config.server("lobby") == Some(old_lobby.as_str()) {
+                        text = VelocityConfig::with_server(&text, "lobby", &new_lobby);
+                    }
+                }
+            }
+            std::fs::write(self.layout.velocity_toml(), text).map_err(|e| e.to_string())?;
         }
         self.refresh_static();
         Ok(())
@@ -714,5 +908,31 @@ impl BenchState {
 
     pub fn components(&self) -> Vec<BenchComponent> {
         self.layout.readiness()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn player_name_validation_rejects_empty_and_control_characters() {
+        assert!(valid_player_name("GRN17"));
+        assert!(valid_player_name("Notch_123"));
+        assert!(!valid_player_name(""));
+        assert!(!valid_player_name("   "));
+        assert!(!valid_player_name("bad\nname"));
+        assert!(!valid_player_name("bad\tname"));
+    }
+
+    #[test]
+    fn player_actions_map_to_console_commands() {
+        assert_eq!(PlayerAction::Kick.command(), "kick");
+        assert_eq!(PlayerAction::Ban.command(), "ban");
+        assert_eq!(PlayerAction::Pardon.command(), "pardon");
+        assert_eq!(PlayerAction::Op.command(), "op");
+        assert_eq!(PlayerAction::Deop.command(), "deop");
+        assert_eq!(PlayerAction::WhitelistAdd.command(), "whitelist add");
+        assert_eq!(PlayerAction::WhitelistRemove.command(), "whitelist remove");
     }
 }

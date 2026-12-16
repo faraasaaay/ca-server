@@ -654,6 +654,132 @@ impl VelocityConfig {
     pub fn with_bind(text: &str, bind: &str) -> String {
         replace_toml_key(text, "bind", bind)
     }
+
+    /// Update one top-level key, preserving the rest of the file.
+    pub fn with_value(text: &str, key: &str, value: &str) -> String {
+        replace_toml_key(text, key, value)
+    }
+
+    /// Update one top-level key with a raw TOML literal (e.g. `false` or
+    /// `["lobby"]`), preserving the rest of the file.
+    pub fn with_raw_value(text: &str, key: &str, raw: &str) -> String {
+        replace_toml_key_in_table(text, "", key, raw, false)
+    }
+
+    /// Update a key inside the `[servers]` table, preserving the rest.
+    pub fn with_server(text: &str, server: &str, target: &str) -> String {
+        replace_toml_key_in_table(text, "[servers]", server, target, true)
+    }
+
+    /// Update `try = [...]` (an inline array) in the `[servers]` table.
+    pub fn with_try(text: &str, value: &str) -> String {
+        replace_toml_key_in_table(text, "[servers]", "try", value, true)
+    }
+
+    /// Update a key inside the `[servers]` table with a raw TOML literal.
+    pub fn with_raw_server(text: &str, server: &str, raw: &str) -> String {
+        replace_toml_key_in_table(text, "[servers]", server, raw, false)
+    }
+}
+
+/// Replace a key's value within a named TOML table (an empty table name means
+/// the top-level table), leaving everything else intact. When `quoted` is
+/// true the value is written as a TOML string; otherwise `new_value` is
+/// written verbatim (for booleans and arrays). If the table or key is
+/// missing, append it.
+fn replace_toml_key_in_table(
+    text: &str,
+    table: &str,
+    key: &str,
+    new_value: &str,
+    quoted: bool,
+) -> String {
+    let mut out = String::new();
+    let mut in_table = table.is_empty();
+    let mut replaced = false;
+    let mut table_seen = table.is_empty();
+    let rendered = if quoted {
+        format!("\"{new_value}\"")
+    } else {
+        new_value.to_string()
+    };
+    for raw in text.lines() {
+        let trimmed = raw.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            if in_table && !replaced && !table.is_empty() {
+                // End of the target table without finding the key: append it.
+                out.push_str(key);
+                out.push_str(" = ");
+                out.push_str(&rendered);
+                out.push('\n');
+                replaced = true;
+            }
+            if !table.is_empty() {
+                in_table = trimmed == table;
+                table_seen |= in_table;
+                out.push_str(raw);
+                out.push('\n');
+                continue;
+            }
+            // For the top-level table, stop looking once a table header is
+            // reached so keys inside `[servers]` are not mistaken for it.
+            in_table = false;
+            out.push_str(raw);
+            out.push('\n');
+            continue;
+        }
+        if in_table && !replaced && trimmed.starts_with(key) {
+            if trimmed
+                .strip_prefix(key)
+                .and_then(|r| r.trim_start().strip_prefix('='))
+                .is_some()
+            {
+                out.push_str(key);
+                out.push_str(" = ");
+                out.push_str(&rendered);
+                out.push('\n');
+                replaced = true;
+                continue;
+            }
+        }
+        out.push_str(raw);
+        out.push('\n');
+    }
+    if !replaced {
+        if !table_seen {
+            out.push('\n');
+            out.push_str(table);
+            out.push('\n');
+        }
+        out.push_str(key);
+        out.push_str(" = ");
+        out.push_str(&rendered);
+        out.push('\n');
+    }
+    out
+}
+
+/// Parse a comma-separated list into a TOML inline array of strings, e.g.
+/// `"lobby, hub"` → `["lobby", "hub"]`.
+pub fn toml_string_array(comma_list: &str) -> String {
+    let items: Vec<String> = comma_list
+        .split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(|item| format!("\"{}\"", item.replace('"', "")))
+        .collect();
+    format!("[{}]", items.join(", "))
+}
+
+/// Format a TOML inline array (`["lobby"]`) as a comma-separated list.
+pub fn toml_array_to_list(raw: &str) -> String {
+    let inner = raw.trim().trim_start_matches('[').trim_end_matches(']');
+    inner
+        .split(',')
+        .map(|item| item.trim().trim_matches('"'))
+        .filter(|item| !item.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn unquote_toml_value(value: &str) -> String {
@@ -1758,6 +1884,281 @@ pub fn lag_summary(log: &str) -> (usize, Option<String>) {
 }
 
 // ---------------------------------------------------------------------------
+// Log clearing, world details, backup entries, restore
+// ---------------------------------------------------------------------------
+
+/// Truncate a text file to zero bytes (creating it if missing).
+fn truncate_file(path: &Path) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(path)
+        .map(|_| ())
+}
+
+/// Clear the console logs.
+///
+/// The app-captured `<root>/logs/calcite.log` is always truncated. Calcite's
+/// own `<root>/calcite/logs/latest.log` is only cleared while the server is
+/// stopped, because Calcite keeps it open for writing while it runs.
+pub fn clear_calcite_log(layout: &BenchLayout, server_running: bool) -> Result<String, String> {
+    truncate_file(&layout.calcite_log()).map_err(|e| format!("Couldn't clear the console log: {e}"))?;
+    if server_running {
+        Ok("Cleared the console log. Calcite's latest.log stays active while the server runs.".to_string())
+    } else {
+        let latest = layout.latest_log();
+        if latest.is_file() {
+            truncate_file(&latest).map_err(|e| format!("Couldn't clear the server log: {e}"))?;
+        }
+        Ok("Cleared the console and server log.".to_string())
+    }
+}
+
+/// One dimension folder inside the world.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DimensionInfo {
+    pub name: String,
+    pub bytes: u64,
+}
+
+/// Everything the World page shows about the generated world.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorldDetails {
+    pub exists: bool,
+    pub level_name: String,
+    pub seed: Option<String>,
+    pub total_bytes: u64,
+    pub last_modified: Option<std::time::SystemTime>,
+    pub region_bytes: u64,
+    pub region_file_count: usize,
+    pub data_bytes: u64,
+    pub dimensions: Vec<DimensionInfo>,
+    pub playerdata_count: usize,
+    pub session_locked: bool,
+}
+
+fn count_files_with_extension(dir: &Path, extension: &str) -> usize {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|entry| entry.path().extension().and_then(|e| e.to_str()) == Some(extension))
+        .count()
+}
+
+/// Inspect the world folder without parsing NBT.
+pub fn inspect_world(layout: &BenchLayout) -> WorldDetails {
+    let props = Properties::load(&layout.server_properties()).ok();
+    let level_name = props
+        .as_ref()
+        .and_then(|p| p.get("level-name"))
+        .filter(|name| !name.is_empty())
+        .unwrap_or("world")
+        .to_string();
+    let seed = props
+        .as_ref()
+        .and_then(|p| p.get("level-seed"))
+        .filter(|seed| !seed.is_empty())
+        .map(str::to_string);
+    let world = layout.calcite_dir().join(&level_name);
+
+    if !world.is_dir() {
+        return WorldDetails {
+            exists: false,
+            level_name,
+            seed,
+            ..WorldDetails::default()
+        };
+    }
+
+    let region = world.join("region");
+    let dimensions_dir = world.join("dimensions");
+    let mut dimensions = Vec::new();
+    if let Ok(entries) = fs::read_dir(&dimensions_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if let Ok(namespace) = fs::read_dir(&path) {
+                    for ns_entry in namespace.flatten() {
+                        if ns_entry.path().is_dir() {
+                            let name = format!(
+                                "{}:{}",
+                                entry.file_name().to_string_lossy(),
+                                ns_entry.file_name().to_string_lossy()
+                            );
+                            dimensions.push(DimensionInfo {
+                                name,
+                                bytes: dir_size(&ns_entry.path()),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (name, rel) in [("nether", "DIM-1"), ("end", "DIM1")] {
+        let path = world.join(rel);
+        if path.is_dir() {
+            dimensions.push(DimensionInfo {
+                name: name.to_string(),
+                bytes: dir_size(&path),
+            });
+        }
+    }
+
+    WorldDetails {
+        exists: true,
+        level_name,
+        seed,
+        total_bytes: dir_size(&world),
+        last_modified: dir_modified(&world),
+        region_bytes: dir_size(&region),
+        region_file_count: count_files_with_extension(&region, "mca"),
+        data_bytes: dir_size(&world.join("data")),
+        dimensions,
+        playerdata_count: count_files_with_extension(&world.join("playerdata"), "dat"),
+        session_locked: world.join("session.lock").is_file(),
+    }
+}
+
+/// One backup archive with its size and timestamp.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BackupEntry {
+    pub name: String,
+    pub path: PathBuf,
+    pub bytes: u64,
+    pub modified: Option<std::time::SystemTime>,
+}
+
+/// Backup archives newest first, with their sizes.
+pub fn list_backup_entries(layout: &BenchLayout) -> Vec<BackupEntry> {
+    let mut entries: Vec<BackupEntry> = list_backups(layout)
+        .into_iter()
+        .filter_map(|path| {
+            let metadata = fs::metadata(&path).ok()?;
+            Some(BackupEntry {
+                name: path.file_name()?.to_str()?.to_string(),
+                path,
+                bytes: metadata.len(),
+                modified: metadata.modified().ok(),
+            })
+        })
+        .collect();
+    entries.sort_by(|a, b| b.name.cmp(&a.name));
+    entries
+}
+
+/// Validate a backup archive name and resolve it under `backups/`.
+pub fn resolve_backup(layout: &BenchLayout, backup_name: &str) -> Result<PathBuf, String> {
+    if backup_name.is_empty()
+        || backup_name.contains('/')
+        || backup_name.contains('\\')
+        || backup_name.contains("..")
+        || !backup_name.ends_with(".zip")
+    {
+        return Err(format!("Invalid backup name: {backup_name}"));
+    }
+    let path = backups_dir(layout).join(backup_name);
+    if !path.is_file() {
+        return Err(format!("Backup not found: {backup_name}"));
+    }
+    Ok(path)
+}
+
+/// Restore a world backup. Refuses while the server is running. The current
+/// `world/` is moved aside to `world.pre-restore` and removed on success;
+/// on failure the previous world is put back.
+pub fn restore_backup(
+    layout: &BenchLayout,
+    backup_name: &str,
+    server_running: bool,
+) -> Result<String, String> {
+    if server_running {
+        return Err("Stop the server before restoring a backup.".to_string());
+    }
+    let archive = resolve_backup(layout, backup_name)?;
+    let world = layout.calcite_dir().join("world");
+    let previous = layout.calcite_dir().join("world.pre-restore");
+
+    if previous.exists() {
+        fs::remove_dir_all(&previous).map_err(|e| e.to_string())?;
+    }
+    let had_world = world.is_dir();
+    if had_world {
+        fs::rename(&world, &previous).map_err(|e| format!("Couldn't move the current world aside: {e}"))?;
+    }
+
+    let staging = layout.calcite_dir().join("world.restoring");
+    let _ = fs::remove_dir_all(&staging);
+    fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
+
+    let extracted = extract_zip(&archive, &staging);
+    let result = extracted.and_then(|()| {
+        // Archives made by `backup_world` contain a top-level `world/` folder;
+        // accept either that or a flat world layout.
+        let source = staging.join("world");
+        let source = if source.is_dir() { source } else { staging.clone() };
+        if world.exists() {
+            fs::remove_dir_all(&world).map_err(|e| e.to_string())?;
+        }
+        fs::rename(&source, &world).map_err(|e| format!("Couldn't move the restored world into place: {e}"))
+    });
+
+    match result {
+        Ok(()) => {
+            let _ = fs::remove_dir_all(&staging);
+            if had_world {
+                let _ = fs::remove_dir_all(&previous);
+            }
+            Ok(format!("Restored {backup_name}."))
+        }
+        Err(message) => {
+            let _ = fs::remove_dir_all(&world);
+            let _ = fs::remove_dir_all(&staging);
+            if had_world && previous.is_dir() {
+                let _ = fs::rename(&previous, &world);
+            }
+            Err(format!("Restore failed: {message}"))
+        }
+    }
+}
+
+/// Human-friendly age of a timestamp, e.g. "2m ago", "3h ago", "4d ago".
+pub fn format_relative_time(time: std::time::SystemTime) -> String {
+    let now = std::time::SystemTime::now();
+    let Ok(elapsed) = now.duration_since(time) else {
+        return "just now".to_string();
+    };
+    let secs = elapsed.as_secs();
+    if secs < 60 {
+        format!("{secs}s ago")
+    } else if secs < 3600 {
+        format!("{}m ago", secs / 60)
+    } else if secs < 86_400 {
+        format!("{}h ago", secs / 3600)
+    } else {
+        format!("{}d ago", secs / 86_400)
+    }
+}
+
+/// Detect whether running Calcite on `server_port` while Velocity's `lobby`
+/// still points at a different local port would break the proxy connection.
+/// Returns the lobby target when it is `127.0.0.1:<port>` and the port
+/// differs, so the Config page can warn or fix it.
+pub fn lobby_port_mismatch(lobby: &str, server_port: &str) -> bool {
+    let Some((_, port)) = lobby.rsplit_once(':') else {
+        return false;
+    };
+    let port = port.trim();
+    !server_port.trim().is_empty() && port != server_port.trim()
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
@@ -1939,5 +2340,176 @@ mod tests {
             find_download_url(meta).as_deref(),
             Some("https://fill.example/velocity.jar")
         );
+    }
+
+    fn temp_bench(name: &str) -> BenchLayout {
+        let root = std::env::temp_dir().join(format!(
+            "calcite-control-{name}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("calcite")).unwrap();
+        let layout = BenchLayout::new(&root);
+        fs::create_dir_all(layout.calcite_dir().join("logs")).unwrap();
+        fs::create_dir_all(layout.logs_dir()).unwrap();
+        layout
+    }
+
+    #[test]
+    fn clear_calcite_log_clears_console_and_latest_when_stopped() {
+        let layout = temp_bench("clear-stopped");
+        fs::write(layout.calcite_log(), "console output").unwrap();
+        fs::write(layout.latest_log(), "latest output").unwrap();
+
+        let note = clear_calcite_log(&layout, false).unwrap();
+        assert!(note.contains("Cleared"));
+        assert_eq!(fs::read_to_string(layout.calcite_log()).unwrap(), "");
+        assert_eq!(fs::read_to_string(layout.latest_log()).unwrap(), "");
+
+        let _ = fs::remove_dir_all(layout.root());
+    }
+
+    #[test]
+    fn clear_calcite_log_keeps_latest_while_running() {
+        let layout = temp_bench("clear-running");
+        fs::write(layout.calcite_log(), "console output").unwrap();
+        fs::write(layout.latest_log(), "latest output").unwrap();
+
+        let note = clear_calcite_log(&layout, true).unwrap();
+        assert!(note.contains("latest.log stays active"));
+        assert_eq!(fs::read_to_string(layout.calcite_log()).unwrap(), "");
+        assert_eq!(fs::read_to_string(layout.latest_log()).unwrap(), "latest output");
+
+        let _ = fs::remove_dir_all(layout.root());
+    }
+
+    #[test]
+    fn inspect_world_reads_layout_details() {
+        let layout = temp_bench("world");
+        fs::write(
+            layout.server_properties(),
+            "level-name=world\nlevel-seed=12345\n",
+        )
+        .unwrap();
+        let world = layout.calcite_dir().join("world");
+        fs::create_dir_all(world.join("region")).unwrap();
+        fs::create_dir_all(world.join("data")).unwrap();
+        fs::create_dir_all(world.join("playerdata")).unwrap();
+        fs::write(world.join("region/r.0.0.mca"), b"abc").unwrap();
+        fs::write(world.join("region/r.0.1.mca"), b"abc").unwrap();
+        fs::write(world.join("playerdata/abc.dat"), b"x").unwrap();
+        fs::write(world.join("session.lock"), b"x").unwrap();
+
+        let details = inspect_world(&layout);
+        assert!(details.exists);
+        assert_eq!(details.level_name, "world");
+        assert_eq!(details.seed.as_deref(), Some("12345"));
+        assert_eq!(details.region_file_count, 2);
+        assert_eq!(details.region_bytes, 6);
+        assert_eq!(details.playerdata_count, 1);
+        assert!(details.session_locked);
+        assert!(details.total_bytes >= 6);
+
+        let _ = fs::remove_dir_all(layout.root());
+    }
+
+    #[test]
+    fn inspect_world_reports_missing_world() {
+        let layout = temp_bench("no-world");
+        let details = inspect_world(&layout);
+        assert!(!details.exists);
+        assert_eq!(details.level_name, "world");
+        let _ = fs::remove_dir_all(layout.root());
+    }
+
+    #[test]
+    fn restore_backup_rejects_traversal_and_running_server() {
+        let layout = temp_bench("restore");
+        assert!(restore_backup(&layout, "../evil.zip", false).is_err());
+        assert!(restore_backup(&layout, "evil.zip", false).is_err());
+        assert!(restore_backup(&layout, "..\\evil.zip", false).is_err());
+        assert_eq!(
+            restore_backup(&layout, "missing.zip", false).unwrap_err(),
+            "Backup not found: missing.zip"
+        );
+        assert_eq!(
+            restore_backup(&layout, "world-1.zip", true).unwrap_err(),
+            "Stop the server before restoring a backup."
+        );
+        let _ = fs::remove_dir_all(layout.root());
+    }
+
+    #[test]
+    fn list_backup_entries_sorts_newest_first_with_sizes() {
+        let layout = temp_bench("backups");
+        let dir = backups_dir(&layout);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("world-20260101-000000.zip"), b"aaaa").unwrap();
+        fs::write(dir.join("world-20260102-000000.zip"), b"bb").unwrap();
+        fs::write(dir.join("notes.txt"), b"x").unwrap();
+
+        let entries = list_backup_entries(&layout);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].name, "world-20260102-000000.zip");
+        assert_eq!(entries[0].bytes, 2);
+        assert_eq!(entries[1].bytes, 4);
+
+        let _ = fs::remove_dir_all(layout.root());
+    }
+
+    #[test]
+    fn relative_time_formats_ages() {
+        let now = std::time::SystemTime::now();
+        assert!(format_relative_time(now).ends_with("s ago"));
+        assert_eq!(
+            format_relative_time(now - std::time::Duration::from_secs(125)),
+            "2m ago"
+        );
+        assert_eq!(
+            format_relative_time(now - std::time::Duration::from_secs(3 * 3600 + 5)),
+            "3h ago"
+        );
+        assert_eq!(
+            format_relative_time(now - std::time::Duration::from_secs(4 * 86_400)),
+            "4d ago"
+        );
+    }
+
+    #[test]
+    fn velocity_updates_other_keys_and_tables() {
+        let text = "config-version = \"2.9\"\nbind = \"0.0.0.0:25565\"\nonline-mode = false\n[servers]\nlobby = \"127.0.0.1:25566\"\ntry = [\"lobby\"]\n[forced-hosts]\n";
+        let out = VelocityConfig::with_value(text, "online-mode", "true");
+        assert!(out.contains("online-mode = \"true\""));
+        let out = VelocityConfig::with_server(text, "lobby", "127.0.0.1:25567");
+        assert!(out.contains("lobby = \"127.0.0.1:25567\""));
+        assert!(out.contains("try = [\"lobby\"]"));
+        let out = VelocityConfig::with_server(text, "extra", "127.0.0.1:1");
+        assert!(out.contains("extra = \"127.0.0.1:1\""));
+    }
+
+    #[test]
+    fn lobby_port_mismatch_detects_differing_ports() {
+        assert!(lobby_port_mismatch("127.0.0.1:25566", "25567"));
+        assert!(!lobby_port_mismatch("127.0.0.1:25566", "25566"));
+        assert!(!lobby_port_mismatch("not-a-host", "25566"));
+    }
+
+    #[test]
+    fn toml_array_helpers_round_trip() {
+        assert_eq!(toml_string_array("lobby, hub"), "[\"lobby\", \"hub\"]");
+        assert_eq!(toml_string_array(" lobby "), "[\"lobby\"]");
+        assert_eq!(toml_string_array(""), "[]");
+        assert_eq!(toml_array_to_list("[\"lobby\", \"hub\"]"), "lobby, hub");
+        assert_eq!(toml_array_to_list("[\"lobby\"]"), "lobby");
+    }
+
+    #[test]
+    fn velocity_raw_updates_write_booleans_and_arrays() {
+        let text = "config-version = \"2.9\"\nbind = \"0.0.0.0:25565\"\nonline-mode = false\n[servers]\nlobby = \"127.0.0.1:25566\"\ntry = [\"lobby\"]\n";
+        let out = VelocityConfig::with_raw_value(text, "online-mode", "true");
+        assert!(out.contains("online-mode = true"));
+        let out = VelocityConfig::with_raw_server(text, "try", "[\"lobby\", \"hub\"]");
+        assert!(out.contains("try = [\"lobby\", \"hub\"]"));
+        assert!(out.contains("online-mode = false"));
     }
 }
