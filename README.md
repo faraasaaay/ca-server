@@ -1,8 +1,9 @@
-# Calcite Control
+# Calcite Server
 
 A GPUI Kit desktop app that manages a self-contained Calcite + Velocity
-Minecraft server bench: set it up from scratch, start/stop/restart it, edit
-config, watch the console, and see players.
+Minecraft server: set it up from scratch or import an existing folder, start and
+stop it, send console commands, manage players, back up the world, edit configs
+and tail logs.
 
 ## What it does
 
@@ -15,22 +16,28 @@ config, watch the console, and see players.
   `jdk25/`, `mc-test/calcite`, `mc-test/velocity`, `playit/`, and the paired
   `forwarding.secret`/`velocity.toml`/`calcite.properties`) into the app's bench
   folder instead of downloading. Nothing in the source folder is moved or
-  modified; files already in the bench are overwritten so a re-import refreshes
-  it, and missing configs are filled in.
-- **Start / Stop / Restart** launch the bench directly (no PowerShell script):
-  Calcite on `127.0.0.1:25566`, waits for its port, then Velocity on port `25565`.
-  Stop kills both process trees (`taskkill /T /F` on Windows).
+  modified.
+- **Start / Stop / Restart** launch the bench directly: Calcite on
+  `127.0.0.1:25566`, waits for its port, then Velocity on port `25565`. Stop kills
+  both process trees (`taskkill /T /F` on Windows).
 - **Start tunnel / Stop tunnel** runs the Playit.gg daemon (`playitd.exe`) with
   the claimed agent secret at `%LOCALAPPDATA%\playit_gg\playit.toml`; its log is
-  written to `logs/playit.log`. The tunnel must be claimed once before starting:
-  run the Playit app once or run `playitd.exe` and follow the claim link.
-- **Config** edits the Velocity bind address, server MOTD and max players.
-- **Logs** shows the live tail of Calcite's `logs/latest.log` (or the app-captured
-  `logs/calcite.log`).
-- **Players** lists online players (parsed from the live log) and all cached
-  players from `usercache.json`.
+  written to `logs/playit.log`. The tunnel must be claimed once before starting.
+- **Console** tails `logs/latest.log` live, auto-scrolls, and sends server
+  commands (e.g. `op GRN17`, `save-all`, `say hi`) to Calcite's stdin.
+- **Players** lists online players with **Op / Kick / Ban** actions, plus
+  operators (`ops.json`), whitelist (`whitelist.json`) and cached players
+  (`usercache.json`).
+- **World** shows world size / difficulty / gamemode and back ups the world
+  folder to `backups/world-YYYYMMDD-HHMMSS.zip`.
+- **Config** edits the Velocity bind address, MOTD, max players, difficulty,
+  gamemode, view/simulation distance, online mode, whitelist and hardcore.
+- **Logs** lists the app-captured and Calcite rotated log files.
+- **Overview** shows status, uptime, player count, world size, lag warnings
+  (`Can't keep up!`), component readiness and the tunnel.
 
-The bench is fully app-owned; nothing from `D:\Movies\calcite` is required.
+Start/finish: the release executable is a Windows GUI (no console window opens).
+Child processes are spawned with `CREATE_NO_WINDOW` so nothing flashes a terminal.
 
 ## Development
 
@@ -50,9 +57,10 @@ cargo test --lib
 
 - `src/backend.rs` — plain-`std` backend: HTTP downloads (via `curl`), zip
   extraction, properties/TOML parsing, config generation, process lifecycle,
-  log tailing, player parsing. Unit-tested with `cargo test --lib`.
+  console commands, world backup, log tailing, player parsing. Unit-tested with
+  `cargo test --lib`.
 - `src/bench.rs` — state and background lifecycle workers bridging the backend
-  and the UI (channels, poll-once-per-750ms loop, shared bench handle).
-- `src/main.rs` — GPUI Kit view: header with status + Start/Stop/Restart/Set up,
-  tabbed pages (Overview, Config, Players, Logs), status bar.
+  and the UI (channels, 750 ms poll loop, shared bench handle).
+- `src/main.rs` — GPUI Kit view: sidebar navigation, header actions, and the
+  Overview / Console / Players / World / Config / Logs pages.
 - `src/lib.rs` — library target for tests.

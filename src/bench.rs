@@ -118,6 +118,24 @@ pub struct BenchState {
     pub velocity: Option<VelocityConfig>,
     pub tunnel_phase: TunnelPhase,
     pub tunnel_error: Option<String>,
+    /// When the current run started (for the uptime metric).
+    pub started_at: Option<std::time::Instant>,
+    /// World folder size and last modification, refreshed on poll.
+    pub world_bytes: u64,
+    pub world_modified: Option<std::time::SystemTime>,
+    pub ops: Vec<CachedPlayer>,
+    pub whitelist: Vec<CachedPlayer>,
+    /// World backup archive names, newest first.
+    pub backups: Vec<String>,
+    /// Log file selected on the Logs page (path + its tail).
+    pub selected_log: Option<std::path::PathBuf>,
+    pub log_text: Arc<str>,
+    /// Error from the last console command or backup.
+    pub action_error: Option<String>,
+    /// Short status note (e.g. "Backup saved").
+    pub action_note: Option<String>,
+    /// Result of the last background action (backup), drained on poll.
+    action_result: Arc<Mutex<Option<Result<String, String>>>>,
     bench: SharedBench,
     playit: SharedPlayit,
     setting_up: bool,
@@ -151,6 +169,17 @@ impl BenchState {
             velocity: None,
             tunnel_phase: TunnelPhase::NotInstalled,
             tunnel_error: None,
+            started_at: None,
+            world_bytes: 0,
+            world_modified: None,
+            ops: Vec::new(),
+            whitelist: Vec::new(),
+            backups: Vec::new(),
+            selected_log: None,
+            log_text: Arc::<str>::from(""),
+            action_error: None,
+            action_note: None,
+            action_result: Arc::new(Mutex::new(None)),
             bench: Arc::new(Mutex::new(None)),
             playit: Arc::new(Mutex::new(None)),
             setting_up: false,
@@ -212,6 +241,21 @@ impl BenchState {
             })
             .flatten()
             .unwrap_or_default();
+        self.ops = backend::ops(&self.layout);
+        self.whitelist = backend::whitelist(&self.layout);
+        self.backups = backend::list_backups(&self.layout)
+            .iter()
+            .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_string))
+            .collect();
+        self.refresh_world();
+    }
+
+    /// Refresh the world size/timestamp (expensive folder walk, so it runs on
+    /// a slow cadence and after lifecycle changes).
+    pub fn refresh_world(&mut self) {
+        let world = self.layout.calcite_dir().join("world");
+        self.world_bytes = backend::dir_size(&world);
+        self.world_modified = backend::dir_modified(&world);
     }
 
     /// Read the console tail and derived player list. Cheap enough for a
@@ -272,6 +316,7 @@ impl BenchState {
                         Ok(()) => {
                             self.phase = Phase::Running;
                             self.error = None;
+                            self.started_at = Some(std::time::Instant::now());
                         }
                         Err(message) => {
                             self.phase = Phase::Failed;
@@ -289,6 +334,8 @@ impl BenchState {
                                 Phase::NeedsSetup
                             };
                             self.error = None;
+                            self.started_at = None;
+                            self.refresh_world();
                         }
                         Err(message) => {
                             self.phase = Phase::Failed;
@@ -302,6 +349,7 @@ impl BenchState {
                         Ok(()) => {
                             self.phase = Phase::Running;
                             self.error = None;
+                            self.started_at = Some(std::time::Instant::now());
                         }
                         Err(message) => {
                             self.phase = Phase::Failed;
@@ -407,6 +455,105 @@ impl BenchState {
         });
     }
 
+    /// Send a command to Calcite's console, e.g. `op GRN17` or `save-all`.
+    pub fn send_command(&mut self, command: &str) {
+        let command = command.trim();
+        if command.is_empty() {
+            return;
+        }
+        let mut bench = self.bench.lock().expect("bench lock");
+        match bench.as_mut() {
+            Some(running) => match running.send_command(command) {
+                Ok(()) => {
+                    self.action_error = None;
+                    self.action_note = Some(format!("Sent: {command}"));
+                }
+                Err(message) => {
+                    self.action_error = Some(message);
+                    self.action_note = None;
+                }
+            },
+            None => {
+                self.action_error = Some("Start the server before sending commands.".into());
+            }
+        }
+    }
+
+    /// Zip the world folder into the backups folder. Runs in a worker because
+    /// the world can be large; the result arrives as an action note/error.
+    pub fn backup_world(&mut self) {
+        self.action_error = None;
+        self.action_note = Some("Backing up the world…".into());
+        let layout = self.layout.clone();
+        let slot = Arc::clone(&self.action_result);
+        thread::spawn(move || {
+            let result = backend::backup_world(&layout).map(|archive| {
+                archive
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("backup")
+                    .to_string()
+            });
+            *slot.lock().expect("action slot") = Some(result);
+        });
+    }
+
+    /// Drain a finished background action (backup) result, if any.
+    pub fn poll_action(&mut self) -> bool {
+        let Some(result) = self.action_result.lock().expect("action slot").take() else {
+            return false;
+        };
+        match result {
+            Ok(name) => {
+                self.action_error = None;
+                self.action_note = Some(format!("Backup saved: {name}"));
+                self.refresh_backups();
+            }
+            Err(message) => {
+                self.action_error = Some(message);
+                self.action_note = None;
+            }
+        }
+        true
+    }
+
+    /// Refresh backups from disk; used right after a backup finishes.
+    pub fn refresh_backups(&mut self) {
+        self.backups = backend::list_backups(&self.layout)
+            .iter()
+            .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_string))
+            .collect();
+    }
+
+    /// Select a log file on the Logs page and read its tail.
+    pub fn select_log(&mut self, path: std::path::PathBuf) {
+        self.selected_log = Some(path.clone());
+        let text = backend::read_tail(&path, 128 * 1024).unwrap_or_default();
+        self.log_text = Arc::from(text);
+    }
+
+    /// Check whether the server process died on its own and reflect it.
+    pub fn poll_process(&mut self) -> bool {
+        if !self.phase.is_running() {
+            return false;
+        }
+        let alive = {
+            let mut bench = self.bench.lock().expect("bench lock");
+            bench
+                .as_mut()
+                .map(|running| running.is_running())
+                .unwrap_or(false)
+        };
+        if !alive {
+            self.bench.lock().expect("bench lock").take();
+            self.phase = Phase::Failed;
+            self.started_at = None;
+            self.error = Some("The server stopped unexpectedly. Check the Logs page.".into());
+            return true;
+        }
+        false
+    }
+
     /// Start the Playit.gg tunnel daemon in a background worker.
     pub fn start_tunnel(&mut self) {
         if self.tunnel_phase.is_busy() || self.tunnel_phase.is_running() {
@@ -500,6 +647,31 @@ impl BenchState {
             });
             let _ = sender.send(LifecycleMessage::SetupDone(result));
         });
+    }
+
+    /// Write a set of `server.properties` keys and the Velocity bind address.
+    pub fn save_server_properties(&mut self, updates: &[(String, String)]) -> Result<(), String> {
+        if self.layout.server_properties().is_file() {
+            let mut props =
+                Properties::load(&self.layout.server_properties()).map_err(|e| e.to_string())?;
+            for (key, value) in updates {
+                props.set(key, value.clone());
+            }
+            props
+                .save(&self.layout.server_properties())
+                .map_err(|e| e.to_string())?;
+        }
+        if let Some((_, bind)) = updates.iter().find(|(key, _)| key == "velocity-bind") {
+            if self.layout.velocity_toml().is_file() {
+                let text = std::fs::read_to_string(self.layout.velocity_toml())
+                    .map_err(|e| e.to_string())?;
+                let updated = VelocityConfig::with_bind(&text, bind);
+                std::fs::write(self.layout.velocity_toml(), updated)
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        self.refresh_static();
+        Ok(())
     }
 
     /// Save edited settings from the config form.

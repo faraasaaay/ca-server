@@ -17,6 +17,25 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 // ---------------------------------------------------------------------------
+// Process helpers
+// ---------------------------------------------------------------------------
+
+/// Keep a child console process (`calcite.exe`, `java.exe`, `tar`, …) from
+/// flashing its own console window when launched by this GUI app.
+fn hide_console(command: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = command;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Layout
 // ---------------------------------------------------------------------------
 
@@ -267,7 +286,8 @@ pub fn download_file(url: &str, destination: &Path) -> Result<(), String> {
 }
 
 fn download_with_curl(curl: &Path, url: &str, destination: &Path) -> Result<(), String> {
-    let status = Command::new(curl)
+    let mut command = Command::new(curl);
+    command
         .arg("-L")
         .arg("-sS")
         .arg("--fail")
@@ -275,7 +295,9 @@ fn download_with_curl(curl: &Path, url: &str, destination: &Path) -> Result<(), 
         .arg("2")
         .arg("-o")
         .arg(destination)
-        .arg(url)
+        .arg(url);
+    hide_console(&mut command);
+    let status = command
         .status()
         .map_err(|e| format!("Couldn't run curl: {e}"))?;
     if !status.success() {
@@ -381,12 +403,15 @@ pub fn extract_zip(archive: &Path, destination: &Path) -> Result<(), String> {
             ps_escape(&archive.to_string_lossy()),
             ps_escape(&destination.to_string_lossy())
         );
-        let status = Command::new("powershell")
+        let mut command = Command::new("powershell");
+        command
             .arg("-NoProfile")
             .arg("-ExecutionPolicy")
             .arg("Bypass")
             .arg("-Command")
-            .arg(script)
+            .arg(script);
+        hide_console(&mut command);
+        let status = command
             .status()
             .map_err(|e| format!("Couldn't run PowerShell to extract archive: {e}"))?;
         if !status.success() {
@@ -1125,6 +1150,8 @@ fn copy_recursive(source: &Path, destination: &Path) -> io::Result<()> {
 pub struct RunningBench {
     calcite: Child,
     velocity: Child,
+    /// Calcite's console input; server commands like `op <player>` go here.
+    calcite_stdin: Option<std::process::ChildStdin>,
     started: Instant,
 }
 
@@ -1140,16 +1167,21 @@ impl RunningBench {
             .find_java()
             .ok_or_else(|| "java.exe was not found in the bundled JDK.".to_string())?;
 
-        // Calcite: stdout and stderr are appended to the bench log.
+        // Calcite: stdout and stderr are appended to the bench log; stdin is a
+        // pipe so the console can send server commands.
         let calcite_out = open_log(&layout.calcite_log())?;
         let calcite_err = calcite_out.try_clone().map_err(|e| e.to_string())?;
-        let mut calcite = Command::new(layout.calcite_exe())
+        let mut calcite_cmd = Command::new(layout.calcite_exe());
+        calcite_cmd
             .current_dir(layout.calcite_dir())
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::from(calcite_out))
-            .stderr(Stdio::from(calcite_err))
+            .stderr(Stdio::from(calcite_err));
+        hide_console(&mut calcite_cmd);
+        let mut calcite = calcite_cmd
             .spawn()
             .map_err(|e| format!("Couldn't start Calcite: {e}"))?;
+        let calcite_stdin = calcite.stdin.take();
 
         // Wait for Calcite to open its port before starting Velocity. If it
         // never comes up, stop what we started and report the log to check.
@@ -1163,7 +1195,8 @@ impl RunningBench {
 
         let velocity_out = open_log(&layout.velocity_log())?;
         let velocity_err = velocity_out.try_clone().map_err(|e| e.to_string())?;
-        let velocity = Command::new(&java)
+        let mut velocity_cmd = Command::new(&java);
+        velocity_cmd
             .arg("-Xms512M")
             .arg("-Xmx1G")
             .arg("-jar")
@@ -1171,13 +1204,16 @@ impl RunningBench {
             .current_dir(layout.velocity_dir())
             .stdin(Stdio::null())
             .stdout(Stdio::from(velocity_out))
-            .stderr(Stdio::from(velocity_err))
+            .stderr(Stdio::from(velocity_err));
+        hide_console(&mut velocity_cmd);
+        let velocity = velocity_cmd
             .spawn()
             .map_err(|e| format!("Couldn't start Velocity: {e}"))?;
 
         Ok(Self {
             calcite,
             velocity,
+            calcite_stdin,
             started: Instant::now(),
         })
     }
@@ -1190,6 +1226,17 @@ impl RunningBench {
         let calcite = matches!(self.calcite.try_wait(), Ok(None));
         let velocity = matches!(self.velocity.try_wait(), Ok(None));
         calcite && velocity
+    }
+
+    /// Send a command to Calcite's console (for example `op GRN17`).
+    pub fn send_command(&mut self, command: &str) -> Result<(), String> {
+        use std::io::Write;
+        let stdin = self
+            .calcite_stdin
+            .as_mut()
+            .ok_or_else(|| "Calcite is not accepting console commands.".to_string())?;
+        writeln!(stdin, "{command}").map_err(|e| format!("Couldn't send the command: {e}"))?;
+        stdin.flush().map_err(|e| format!("Couldn't send the command: {e}"))
     }
 
     /// Stop both processes and their children.
@@ -1244,12 +1291,7 @@ impl RunningPlayit {
             .stdout(Stdio::null())
             .stderr(Stdio::null());
 
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            command.creation_flags(CREATE_NO_WINDOW);
-        }
+        hide_console(&mut command);
 
         let child = command
             .spawn()
@@ -1289,13 +1331,16 @@ fn kill_tree(child: &mut Child) -> Result<(), String> {
     }
     #[cfg(windows)]
     {
-        let status = Command::new("taskkill")
+        let mut command = Command::new("taskkill");
+        command
             .arg("/PID")
             .arg(child.id().to_string())
             .arg("/T")
             .arg("/F")
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::null());
+        hide_console(&mut command);
+        let status = command
             .status()
             .map_err(|e| format!("taskkill failed: {e}"))?;
         if !status.success() && matches!(child.try_wait(), Ok(None)) {
@@ -1458,6 +1503,261 @@ fn player_left(line: &str) -> Option<String> {
 }
 
 // ---------------------------------------------------------------------------
+// Dashboard helpers: world, backups, log files, ops/whitelist
+// ---------------------------------------------------------------------------
+
+/// Size of the world folder in bytes (recursively).
+pub fn dir_size(path: &Path) -> u64 {
+    let mut total = 0;
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.is_dir() {
+                stack.push(entry.path());
+            } else {
+                total += meta.len();
+            }
+        }
+    }
+    total
+}
+
+/// Last modified time of the most recently touched file in a folder.
+pub fn dir_modified(path: &Path) -> Option<std::time::SystemTime> {
+    let mut newest: Option<std::time::SystemTime> = None;
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if entry.path().is_dir() {
+                stack.push(entry.path());
+                continue;
+            }
+            if let Ok(meta) = entry.metadata() {
+                if let Ok(time) = meta.modified() {
+                    if newest.is_none_or(|n| time > n) {
+                        newest = Some(time);
+                    }
+                }
+            }
+        }
+    }
+    newest
+}
+
+/// Where world backups are stored.
+pub fn backups_dir(layout: &BenchLayout) -> PathBuf {
+    layout.root().join("backups")
+}
+
+/// Back up the `world` folder to `backups/world-YYYYMMDD-HHMMSS.zip`.
+/// Returns the archive path. The server can stay running (files are copied
+/// and zipped).
+pub fn backup_world(layout: &BenchLayout) -> Result<PathBuf, String> {
+    let world = layout.calcite_dir().join("world");
+    if !world.is_dir() {
+        return Err(format!(
+            "No world folder yet at {} — start the server once to create it.",
+            world.display()
+        ));
+    }
+    let dir = backups_dir(layout);
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let stamp = local_timestamp();
+    let archive = dir.join(format!("world-{stamp}.zip"));
+    zip_dir(&world, &archive)?;
+    Ok(archive)
+}
+
+/// List world backups newest first.
+pub fn list_backups(layout: &BenchLayout) -> Vec<PathBuf> {
+    let dir = backups_dir(layout);
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("zip"))
+        .collect();
+    files.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
+    files
+}
+
+fn local_timestamp() -> String {
+    // Local wall-clock time without a date dependency: use `date` on Windows
+    // is unavailable, so format from the system clock in UTC+offset-free form.
+    // `SystemTime` in seconds → approximate calendar date via a small civil
+    // calendar conversion.
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let (y, m, d, hh, mm, ss) = civil_from_unix(secs);
+    format!("{y:04}{m:02}{d:02}-{hh:02}{mm:02}{ss:02}")
+}
+
+/// Convert unix seconds to (year, month, day, hour, minute, second) UTC.
+fn civil_from_unix(secs: u64) -> (i64, u32, u32, u32, u32, u32) {
+    let days = (secs / 86_400) as i64;
+    let rem = (secs % 86_400) as u32;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u32;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = y + if m <= 2 { 1 } else { 0 };
+    (
+        y,
+        m,
+        d,
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60,
+    )
+}
+
+/// Zip a folder using the system `tar` (Windows 10+ ships bsdtar, which can
+/// make zip archives) or PowerShell `Compress-Archive` as a fallback.
+fn zip_dir(source: &Path, archive: &Path) -> Result<(), String> {
+    let parent = source.parent().unwrap_or(source);
+    let name = source
+        .file_name()
+        .ok_or_else(|| "Invalid folder name".to_string())?;
+    if let Some(tar) = find_on_path("tar.exe") {
+        let mut command = Command::new(&tar);
+        command
+            .arg("-a")
+            .arg("-cf")
+            .arg(archive)
+            .arg("-C")
+            .arg(parent)
+            .arg(name);
+        hide_console(&mut command);
+        let status = command
+            .status()
+            .map_err(|e| format!("Couldn't run tar: {e}"))?;
+        if status.success() {
+            return Ok(());
+        }
+    }
+    #[cfg(windows)]
+    {
+        let script = format!(
+            "$ErrorActionPreference='Stop'; Compress-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
+            ps_escape(&source.to_string_lossy()),
+            ps_escape(&archive.to_string_lossy())
+        );
+        let mut command = Command::new("powershell");
+        command
+            .arg("-NoProfile")
+            .arg("-ExecutionPolicy")
+            .arg("Bypass")
+            .arg("-Command")
+            .arg(script);
+        hide_console(&mut command);
+        let status = command
+            .status()
+            .map_err(|e| format!("Couldn't run PowerShell to create the backup: {e}"))?;
+        if status.success() {
+            return Ok(());
+        }
+    }
+    Err("Couldn't create the world backup archive.".to_string())
+}
+
+/// Human readable byte count, e.g. "64.6 MB".
+pub fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.1} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.1} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// The log files the Logs page can show: the app-captured logs plus Calcite's
+/// own rotated logs, newest first.
+pub fn list_log_files(layout: &BenchLayout) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    for dir in [layout.logs_dir(), layout.calcite_dir().join("logs")] {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let is_log = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(".log") || n.ends_with(".log.gz"));
+            if is_log && !files.contains(&path) {
+                files.push(path);
+            }
+        }
+    }
+    files.sort_by(|a, b| {
+        b.metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .cmp(&a.metadata().and_then(|m| m.modified()).ok())
+    });
+    files
+}
+
+/// Read a small JSON list file of player names/uids (`ops.json`,
+/// `whitelist.json`), returning `(name, uuid)` pairs.
+pub fn parse_player_list(text: &str) -> Vec<CachedPlayer> {
+    parse_usercache(text)
+}
+
+/// Operators from `ops.json`.
+pub fn ops(layout: &BenchLayout) -> Vec<CachedPlayer> {
+    fs::read_to_string(layout.calcite_dir().join("ops.json"))
+        .map(|text| parse_player_list(&text))
+        .unwrap_or_default()
+}
+
+/// Whitelisted players from `whitelist.json`.
+pub fn whitelist(layout: &BenchLayout) -> Vec<CachedPlayer> {
+    fs::read_to_string(layout.calcite_dir().join("whitelist.json"))
+        .map(|text| parse_player_list(&text))
+        .unwrap_or_default()
+}
+
+/// Recently crashed / lagging info from the console: count of "Can't keep up"
+/// warnings and the last one, if any.
+pub fn lag_summary(log: &str) -> (usize, Option<String>) {
+    let mut count = 0;
+    let mut last = None;
+    for line in log.lines() {
+        if let Some(rest) = line.split("Can't keep up!").nth(1) {
+            count += 1;
+            last = Some(rest.trim().to_string());
+        }
+    }
+    (count, last)
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
@@ -1573,6 +1873,35 @@ mod tests {
     fn import_layout_rejects_a_non_bench_folder() {
         let source = ImportLayout::new(std::env::temp_dir());
         assert!(source.validate().is_err());
+    }
+
+    #[test]
+    fn format_bytes_uses_readable_units() {
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(2048), "2.0 KB");
+        assert_eq!(format_bytes(5 * 1024 * 1024), "5.0 MB");
+    }
+
+    #[test]
+    fn lag_summary_counts_warnings() {
+        let log = "[00:01] Can't keep up! Is the server overloaded? Running 2005ms or 40 ticks behind\n[00:02] Can't keep up! Is the server overloaded? Running 3000ms or 60 ticks behind\n";
+        let (count, last) = lag_summary(log);
+        assert_eq!(count, 2);
+        assert_eq!(last.unwrap(), "Is the server overloaded? Running 3000ms or 60 ticks behind");
+    }
+
+    #[test]
+    fn civil_from_unix_matches_a_known_date() {
+        // 2026-01-01 00:00:00 UTC
+        assert_eq!(civil_from_unix(1_767_225_600), (2026, 1, 1, 0, 0, 0));
+    }
+
+    #[test]
+    fn parse_player_list_reads_ops_json() {
+        let text = r#"[{"uuid":"abc","name":"GRN17","level":4}]"#;
+        let players = parse_player_list(text);
+        assert_eq!(players.len(), 1);
+        assert_eq!(players[0].name, "GRN17");
     }
 
     #[test]
