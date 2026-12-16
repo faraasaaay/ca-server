@@ -1855,6 +1855,13 @@ pub fn parse_player_list(text: &str) -> Vec<CachedPlayer> {
     parse_usercache(text)
 }
 
+/// Banned players from `banned-players.json`.
+pub fn banned_players(layout: &BenchLayout) -> Vec<CachedPlayer> {
+    fs::read_to_string(layout.calcite_dir().join("banned-players.json"))
+        .map(|text| parse_player_list(&text))
+        .unwrap_or_default()
+}
+
 /// Operators from `ops.json`.
 pub fn ops(layout: &BenchLayout) -> Vec<CachedPlayer> {
     fs::read_to_string(layout.calcite_dir().join("ops.json"))
@@ -2125,6 +2132,46 @@ pub fn restore_backup(
             }
             Err(format!("Restore failed: {message}"))
         }
+    }
+}
+
+/// Delete a backup archive after validating its name stays inside `backups/`.
+pub fn delete_backup(layout: &BenchLayout, backup_name: &str) -> Result<String, String> {
+    let archive = resolve_backup(layout, backup_name)?;
+    fs::remove_file(&archive).map_err(|e| format!("Couldn't delete {backup_name}: {e}"))?;
+    Ok(format!("Deleted {backup_name}."))
+}
+
+/// Open a local folder or file in the system file manager.
+pub fn open_in_file_manager(path: &Path) -> Result<(), String> {
+    if !path.exists() {
+        return Err(format!("Path does not exist: {}", path.display()));
+    }
+    #[cfg(windows)]
+    {
+        let mut command = Command::new("explorer");
+        command.arg(path);
+        hide_console(&mut command);
+        command
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Couldn't open Explorer: {e}"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(path)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Couldn't open Finder: {e}"))
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        Command::new("xdg-open")
+            .arg(path)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Couldn't open file manager: {e}"))
     }
 }
 
@@ -2511,5 +2558,35 @@ mod tests {
         let out = VelocityConfig::with_raw_server(text, "try", "[\"lobby\", \"hub\"]");
         assert!(out.contains("try = [\"lobby\", \"hub\"]"));
         assert!(out.contains("online-mode = false"));
+    }
+
+    #[test]
+    fn delete_backup_rejects_traversal_and_removes_valid_zip() {
+        let layout = temp_bench("delete-backup");
+        let dir = backups_dir(&layout);
+        fs::create_dir_all(&dir).unwrap();
+        let zip_path = dir.join("world-20260101-000000.zip");
+        fs::write(&zip_path, b"zip").unwrap();
+
+        assert!(delete_backup(&layout, "../escape.zip").is_err());
+        assert!(delete_backup(&layout, "missing.zip").is_err());
+        assert!(delete_backup(&layout, "world-20260101-000000.zip").is_ok());
+        assert!(!zip_path.exists());
+
+        let _ = fs::remove_dir_all(layout.root());
+    }
+
+    #[test]
+    fn banned_players_parses_json_entries() {
+        let layout = temp_bench("banned");
+        fs::write(
+            layout.calcite_dir().join("banned-players.json"),
+            r#"[{"uuid":"11111111-2222-3333-4444-555555555555","name":"Griefer","reason":"Spam"}]"#,
+        )
+        .unwrap();
+        let banned = banned_players(&layout);
+        assert_eq!(banned.len(), 1);
+        assert_eq!(banned[0].name, "Griefer");
+        let _ = fs::remove_dir_all(layout.root());
     }
 }

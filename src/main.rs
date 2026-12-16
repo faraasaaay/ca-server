@@ -7,24 +7,36 @@ use std::time::Duration;
 use calcite_server::backend;
 use calcite_server::bench::{BenchState, Phase, PlayerAction, TunnelPhase};
 use calcite_server::metrics::MetricsHistory;
+use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::dialog::DialogFooter;
+use gpui_kit::component::empty::{
+    Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle,
+};
+use gpui_kit::component::group_box::{GroupBox, GroupBoxVariants as _};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::label::Label;
+use gpui_kit::component::notification::Notification;
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::separator::Separator;
+use gpui_kit::component::sidebar::{
+    Sidebar, SidebarCollapsible, SidebarGroup, SidebarMenu, SidebarMenuItem, SidebarToggleButton,
+};
 use gpui_kit::component::status_bar::StatusBar;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::theme::{Theme, ThemeMode};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _, StyledExt as _,
-    WindowExt as _, h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
+    StyledExt as _, WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 // ---------------------------------------------------------------------------
-// Navigation
+// Navigation & view enums
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,6 +79,7 @@ enum PlayersTab {
     Operators,
     Whitelist,
     Known,
+    Banned,
 }
 
 impl PlayersTab {
@@ -76,9 +89,126 @@ impl PlayersTab {
             PlayersTab::Operators => 1,
             PlayersTab::Whitelist => 2,
             PlayersTab::Known => 3,
+            PlayersTab::Banned => 4,
         }
     }
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConsoleFilter {
+    All,
+    WarnError,
+    Chat,
+}
+
+impl ConsoleFilter {
+    fn index(self) -> usize {
+        match self {
+            ConsoleFilter::All => 0,
+            ConsoleFilter::WarnError => 1,
+            ConsoleFilter::Chat => 2,
+        }
+    }
+
+    fn matches(self, line: &str) -> bool {
+        match self {
+            ConsoleFilter::All => true,
+            ConsoleFilter::WarnError => {
+                let upper = line.to_ascii_uppercase();
+                upper.contains("WARN")
+                    || upper.contains("ERROR")
+                    || upper.contains("EXCEPTION")
+                    || line.contains("Can't keep up!")
+            }
+            ConsoleFilter::Chat => {
+                line.contains("System chat:")
+                    || line.contains("<")
+                    || line.contains("joined the game")
+                    || line.contains("left the game")
+                    || line.contains("UUID of player ")
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UiDensity {
+    Compact,
+    Standard,
+    Comfortable,
+}
+
+impl UiDensity {
+    fn index(self) -> usize {
+        match self {
+            UiDensity::Compact => 0,
+            UiDensity::Standard => 1,
+            UiDensity::Comfortable => 2,
+        }
+    }
+
+    fn font_size(self) -> Pixels {
+        match self {
+            UiDensity::Compact => px(14.0),
+            UiDensity::Standard => px(16.0),
+            UiDensity::Comfortable => px(17.5),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConfigSectionFilter {
+    All,
+    Server,
+    Gameplay,
+    World,
+    Security,
+    ResourceQuery,
+    Velocity,
+    Calcite,
+    Appearance,
+}
+
+impl ConfigSectionFilter {
+    fn label(self) -> &'static str {
+        match self {
+            ConfigSectionFilter::All => "All",
+            ConfigSectionFilter::Server => "Server",
+            ConfigSectionFilter::Gameplay => "Gameplay",
+            ConfigSectionFilter::World => "World",
+            ConfigSectionFilter::Security => "Security",
+            ConfigSectionFilter::ResourceQuery => "Packs & Query",
+            ConfigSectionFilter::Velocity => "Velocity",
+            ConfigSectionFilter::Calcite => "Calcite",
+            ConfigSectionFilter::Appearance => "App UI",
+        }
+    }
+
+    fn section_name(self) -> Option<&'static str> {
+        match self {
+            ConfigSectionFilter::All | ConfigSectionFilter::Appearance => None,
+            ConfigSectionFilter::Server => Some("Server"),
+            ConfigSectionFilter::Gameplay => Some("Gameplay"),
+            ConfigSectionFilter::World => Some("World generation"),
+            ConfigSectionFilter::Security => Some("Security & network"),
+            ConfigSectionFilter::ResourceQuery => Some("Resource pack & query"),
+            ConfigSectionFilter::Velocity => Some("Velocity proxy"),
+            ConfigSectionFilter::Calcite => Some("Calcite forwarding"),
+        }
+    }
+}
+
+const CONFIG_FILTERS: &[ConfigSectionFilter] = &[
+    ConfigSectionFilter::All,
+    ConfigSectionFilter::Server,
+    ConfigSectionFilter::Gameplay,
+    ConfigSectionFilter::World,
+    ConfigSectionFilter::Security,
+    ConfigSectionFilter::ResourceQuery,
+    ConfigSectionFilter::Velocity,
+    ConfigSectionFilter::Calcite,
+    ConfigSectionFilter::Appearance,
+];
 
 // ---------------------------------------------------------------------------
 // Config fields (declarative table so the form stays flat and complete)
@@ -88,13 +218,12 @@ impl PlayersTab {
 enum FieldKind {
     Text,
     Bool,
-    /// A segmented picker over a fixed option list.
     Choice,
 }
 
 #[derive(Clone, Copy)]
 struct ConfigField {
-    /// `server.properties` key, or a `velocity-*` pseudo key for `velocity.toml`.
+    /// `server.properties` key, `calcite-*` for `calcite.properties`, or `velocity-*` for `velocity.toml`.
     key: &'static str,
     label: &'static str,
     help: &'static str,
@@ -122,6 +251,9 @@ const CONFIG_FIELDS: &[ConfigField] = &[
     ConfigField { key: "pvp", label: "PvP", help: "Allow player-versus-player combat", section: "Gameplay", kind: FieldKind::Bool, options: &[], default: "true" },
     ConfigField { key: "force-gamemode", label: "Force gamemode", help: "Apply the default gamemode on every join", section: "Gameplay", kind: FieldKind::Bool, options: &[], default: "false" },
     ConfigField { key: "allow-flight", label: "Allow flight", help: "Do not kick players who appear to fly", section: "Gameplay", kind: FieldKind::Bool, options: &[], default: "false" },
+    ConfigField { key: "spawn-monsters", label: "Spawn monsters", help: "Allow hostile mobs to spawn", section: "Gameplay", kind: FieldKind::Bool, options: &[], default: "true" },
+    ConfigField { key: "spawn-animals", label: "Spawn animals", help: "Allow passive animals to spawn", section: "Gameplay", kind: FieldKind::Bool, options: &[], default: "true" },
+    ConfigField { key: "spawn-npcs", label: "Spawn villagers", help: "Allow villagers and NPCs to spawn", section: "Gameplay", kind: FieldKind::Bool, options: &[], default: "true" },
     ConfigField { key: "spawn-protection", label: "Spawn protection", help: "Radius around spawn where only operators can build (0 disables)", section: "Gameplay", kind: FieldKind::Text, options: &[], default: "16" },
     ConfigField { key: "op-permission-level", label: "Op permission level", help: "Default permission level for operators (1–4)", section: "Gameplay", kind: FieldKind::Text, options: &[], default: "4" },
     ConfigField { key: "function-permission-level", label: "Function permission level", help: "Permission level needed for /function (1–4)", section: "Gameplay", kind: FieldKind::Text, options: &[], default: "2" },
@@ -129,10 +261,11 @@ const CONFIG_FIELDS: &[ConfigField] = &[
     // -- World generation --
     ConfigField { key: "level-name", label: "Level name", help: "World folder name", section: "World generation", kind: FieldKind::Text, options: &[], default: "world" },
     ConfigField { key: "level-seed", label: "Level seed", help: "Leave empty for a random seed", section: "World generation", kind: FieldKind::Text, options: &[], default: "" },
-    ConfigField { key: "level-type", label: "Level type", help: "minecraft:normal, flat, large_biomes or amplified", section: "World generation", kind: FieldKind::Text, options: &[], default: "minecraft\\:normal" },
+    ConfigField { key: "level-type", label: "Level type", help: "World preset (normal, flat, large_biomes, amplified)", section: "World generation", kind: FieldKind::Choice, options: &["minecraft\\:normal", "minecraft\\:flat", "minecraft\\:large_biomes", "minecraft\\:amplified"], default: "minecraft\\:normal" },
     ConfigField { key: "max-world-size", label: "Max world size", help: "World border radius in blocks", section: "World generation", kind: FieldKind::Text, options: &[], default: "29999984" },
     ConfigField { key: "view-distance", label: "View distance", help: "Chunk radius sent to clients (2–32)", section: "World generation", kind: FieldKind::Text, options: &[], default: "10" },
     ConfigField { key: "simulation-distance", label: "Simulation distance", help: "Chunk radius that ticks (2–32)", section: "World generation", kind: FieldKind::Text, options: &[], default: "10" },
+    ConfigField { key: "entity-broadcast-range-percentage", label: "Entity range %", help: "How far entities render to clients (10–1000)", section: "World generation", kind: FieldKind::Text, options: &[], default: "100" },
     ConfigField { key: "generate-structures", label: "Generate structures", help: "Villages, temples, strongholds…", section: "World generation", kind: FieldKind::Bool, options: &[], default: "true" },
     ConfigField { key: "allow-nether", label: "Allow nether", help: "Enable the Nether dimension", section: "World generation", kind: FieldKind::Bool, options: &[], default: "true" },
 
@@ -140,6 +273,8 @@ const CONFIG_FIELDS: &[ConfigField] = &[
     ConfigField { key: "online-mode", label: "Online mode", help: "Require Mojang accounts (must stay off behind Velocity)", section: "Security & network", kind: FieldKind::Bool, options: &[], default: "false" },
     ConfigField { key: "white-list", label: "Whitelist", help: "Only allow listed players to join", section: "Security & network", kind: FieldKind::Bool, options: &[], default: "false" },
     ConfigField { key: "enforce-whitelist", label: "Enforce whitelist", help: "Kick players removed from the whitelist", section: "Security & network", kind: FieldKind::Bool, options: &[], default: "false" },
+    ConfigField { key: "enforce-secure-profile", label: "Enforce secure profile", help: "Require Mojang-signed public key for chat", section: "Security & network", kind: FieldKind::Bool, options: &[], default: "true" },
+    ConfigField { key: "log-ips", label: "Log player IPs", help: "Include client IP addresses in server logs", section: "Security & network", kind: FieldKind::Bool, options: &[], default: "true" },
     ConfigField { key: "prevent-proxy-connections", label: "Prevent proxy connections", help: "Reject players whose IP differs from their login IP", section: "Security & network", kind: FieldKind::Bool, options: &[], default: "false" },
     ConfigField { key: "enable-command-block", label: "Command blocks", help: "Enable command blocks", section: "Security & network", kind: FieldKind::Bool, options: &[], default: "false" },
     ConfigField { key: "broadcast-console-to-ops", label: "Broadcast console to ops", help: "Show console commands to operators", section: "Security & network", kind: FieldKind::Bool, options: &[], default: "true" },
@@ -148,7 +283,7 @@ const CONFIG_FIELDS: &[ConfigField] = &[
     ConfigField { key: "network-compression-threshold", label: "Compression threshold", help: "Packet size above which packets are compressed (-1 disables)", section: "Security & network", kind: FieldKind::Text, options: &[], default: "256" },
     ConfigField { key: "rate-limit", label: "Rate limit", help: "Max packets per second per player (0 disables)", section: "Security & network", kind: FieldKind::Text, options: &[], default: "0" },
     ConfigField { key: "max-tick-time", label: "Max tick time", help: "Watchdog threshold in ms (-1 disables)", section: "Security & network", kind: FieldKind::Text, options: &[], default: "60000" },
-    ConfigField { key: "region-file-compression", label: "Region compression", help: "deflate, lz4 or none", section: "Security & network", kind: FieldKind::Text, options: &[], default: "deflate" },
+    ConfigField { key: "region-file-compression", label: "Region compression", help: "Compression format used for region chunks", section: "Security & network", kind: FieldKind::Choice, options: &["deflate", "lz4", "none"], default: "deflate" },
 
     // -- Resource pack & query/RCON --
     ConfigField { key: "require-resource-pack", label: "Require resource pack", help: "Kick players who decline the resource pack", section: "Resource pack & query", kind: FieldKind::Bool, options: &[], default: "false" },
@@ -161,10 +296,14 @@ const CONFIG_FIELDS: &[ConfigField] = &[
     // -- Velocity proxy --
     ConfigField { key: "velocity-bind", label: "Proxy bind address", help: "host:port Velocity listens on", section: "Velocity proxy", kind: FieldKind::Text, options: &[], default: "0.0.0.0:25565" },
     ConfigField { key: "velocity-online-mode", label: "Proxy online mode", help: "Require Mojang authentication at the proxy", section: "Velocity proxy", kind: FieldKind::Bool, options: &[], default: "false" },
-    ConfigField { key: "velocity-player-info-forwarding-mode", label: "Forwarding mode", help: "modern or legacy player-info forwarding", section: "Velocity proxy", kind: FieldKind::Text, options: &[], default: "modern" },
+    ConfigField { key: "velocity-player-info-forwarding-mode", label: "Forwarding mode", help: "Player-info forwarding protocol to Calcite", section: "Velocity proxy", kind: FieldKind::Choice, options: &["modern", "legacy", "bungeeguard", "none"], default: "modern" },
     ConfigField { key: "velocity-forwarding-secret-file", label: "Secret file", help: "File holding the shared forwarding secret", section: "Velocity proxy", kind: FieldKind::Text, options: &[], default: "forwarding.secret" },
     ConfigField { key: "velocity-lobby", label: "Lobby server", help: "host:port Velocity forwards players to", section: "Velocity proxy", kind: FieldKind::Text, options: &[], default: "127.0.0.1:25566" },
     ConfigField { key: "velocity-try", label: "Try servers", help: "Comma-separated server names to try in order", section: "Velocity proxy", kind: FieldKind::Text, options: &[], default: "lobby" },
+
+    // -- Calcite forwarding --
+    ConfigField { key: "calcite-velocity-forwarding", label: "Velocity forwarding", help: "Verify forwarded player data from Velocity using the shared secret", section: "Calcite forwarding", kind: FieldKind::Bool, options: &[], default: "true" },
+    ConfigField { key: "calcite-velocity-secret", label: "Forwarding secret", help: "Must match Velocity's forwarding.secret", section: "Calcite forwarding", kind: FieldKind::Text, options: &[], default: "" },
 ];
 
 const CONFIG_SECTIONS: &[&str] = &[
@@ -174,6 +313,7 @@ const CONFIG_SECTIONS: &[&str] = &[
     "Security & network",
     "Resource pack & query",
     "Velocity proxy",
+    "Calcite forwarding",
 ];
 
 enum ConfigControl {
@@ -189,16 +329,31 @@ enum ConfigControl {
 struct CalciteApp {
     state: BenchState,
     page: Page,
+    sidebar_collapsed: bool,
     dark_mode: bool,
+    ui_density: UiDensity,
     players_tab: PlayersTab,
-    // Console / dialogs.
+    // Inputs.
     command_input: Entity<InputState>,
     import_input: Entity<InputState>,
     player_name_input: Entity<InputState>,
+    player_search_input: Entity<InputState>,
+    console_search_input: Entity<InputState>,
+    config_search_input: Entity<InputState>,
+    log_search_input: Entity<InputState>,
+    // Console & Logs options.
     console_scroll: ScrollHandle,
-    // Config form (aligned with CONFIG_FIELDS).
+    console_auto_scroll: bool,
+    console_wrap: bool,
+    console_filter: ConsoleFilter,
+    command_history: Vec<String>,
+    log_wrap: bool,
+    // Config form.
+    config_section: ConfigSectionFilter,
     config_controls: Vec<ConfigControl>,
     saved_note: Option<String>,
+    dismissed_error: Option<String>,
+    _subscriptions: Vec<Subscription>,
     _poll_task: Task<()>,
 }
 
@@ -206,32 +361,93 @@ impl CalciteApp {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let state = BenchState::new(backend::BenchLayout::new(backend::BenchLayout::default_root()));
 
-        let input = |window: &mut Window,
-                     cx: &mut Context<Self>,
-                     placeholder: &'static str,
-                     value: String| {
+        let make_input = |window: &mut Window,
+                          cx: &mut Context<Self>,
+                          placeholder: &'static str,
+                          value: String| {
             cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder(placeholder)
                     .default_value(value)
             })
         };
-        let command_input = input(window, cx, "Enter a server command (e.g. list, say hello)…", String::new());
-        let import_input = input(window, cx, "D:\\Movies\\calcite", "D:\\Movies\\calcite".to_string());
-        let player_name_input = input(window, cx, "Player name", String::new());
+        let command_input = make_input(
+            window,
+            cx,
+            "Enter a command and press Enter (e.g. list, say hello)…",
+            String::new(),
+        );
+        let import_input = make_input(
+            window,
+            cx,
+            "D:\\Movies\\calcite",
+            "D:\\Movies\\calcite".to_string(),
+        );
+        let player_name_input = make_input(window, cx, "Player name…", String::new());
+        let player_search_input = make_input(window, cx, "Filter players…", String::new());
+        let console_search_input = make_input(window, cx, "Filter output…", String::new());
+        let config_search_input = make_input(window, cx, "Search settings…", String::new());
+        let log_search_input = make_input(window, cx, "Search log lines…", String::new());
+
         let config_controls = build_config_controls(&state, window, cx);
+
+        let mut subscriptions = Vec::new();
+        subscriptions.push(cx.subscribe_in(
+            &command_input,
+            window,
+            |this, _, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { secondary: false, .. }) {
+                    this.submit_console_command(window, cx);
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &player_name_input,
+            window,
+            |this, _, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { secondary: false, .. }) {
+                    this.add_player_from_input(PlayerAction::WhitelistAdd, window, cx);
+                }
+            },
+        ));
+        for input in [
+            &player_search_input,
+            &console_search_input,
+            &config_search_input,
+            &log_search_input,
+        ] {
+            subscriptions.push(cx.subscribe(input, |_, _, event, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            }));
+        }
 
         let mut app = Self {
             state,
             page: Page::Overview,
+            sidebar_collapsed: false,
             dark_mode: true,
+            ui_density: UiDensity::Standard,
             players_tab: PlayersTab::Online,
             command_input,
             import_input,
             player_name_input,
+            player_search_input,
+            console_search_input,
+            config_search_input,
+            log_search_input,
             console_scroll: ScrollHandle::new(),
+            console_auto_scroll: true,
+            console_wrap: true,
+            console_filter: ConsoleFilter::All,
+            command_history: Vec::new(),
+            log_wrap: true,
+            config_section: ConfigSectionFilter::All,
             config_controls,
             saved_note: None,
+            dismissed_error: None,
+            _subscriptions: subscriptions,
             _poll_task: Task::ready(()),
         };
         app._poll_task = cx.spawn(async move |this, cx| loop {
@@ -240,11 +456,14 @@ impl CalciteApp {
                 .await;
             let alive = this.update(cx, |this, cx| {
                 let mut changed = this.state.poll_messages();
+                if this.state.error.is_none() {
+                    this.dismissed_error = None;
+                }
                 let before = this.state.console_len();
                 this.state.poll_logs();
                 if this.state.console_len() != before {
                     changed = true;
-                    if this.page == Page::Console {
+                    if this.page == Page::Console && this.console_auto_scroll {
                         this.console_scroll.scroll_to_bottom();
                     }
                 }
@@ -268,9 +487,10 @@ impl CalciteApp {
         app
     }
 
-    // ---- Lifecycle handlers ----
+    // ---- Lifecycle & command helpers ----
 
     fn on_start(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.dismissed_error = None;
         self.state.start();
         cx.notify();
     }
@@ -286,6 +506,7 @@ impl CalciteApp {
     }
 
     fn on_setup(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.dismissed_error = None;
         self.state.setup();
         cx.notify();
     }
@@ -300,45 +521,247 @@ impl CalciteApp {
         cx.notify();
     }
 
-    fn on_toggle_theme(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
-        self.dark_mode = !self.dark_mode;
-        let mode = if self.dark_mode {
+    fn set_dark_mode(&mut self, dark: bool, cx: &mut Context<Self>) {
+        self.dark_mode = dark;
+        let mode = if dark {
             ThemeMode::Dark
         } else {
             ThemeMode::Light
         };
+        let font_size = self.ui_density.font_size();
         Theme::change(mode, None, cx);
-        cx.notify();
-    }
-
-    fn on_clear_console(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
-        self.state.clear_console();
-        self.console_scroll.scroll_to_bottom();
-        cx.notify();
-    }
-
-    fn on_send_command(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let command = self.command_input.read(cx).value().to_string();
-        self.state.send_command(&command);
-        self.command_input.update(cx, |state, cx| {
-            state.set_value("", window, cx);
+        Theme::update(cx, |theme| {
+            theme.font_size = font_size;
         });
         cx.notify();
     }
 
-    fn on_backup(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn set_ui_density(&mut self, density: UiDensity, cx: &mut Context<Self>) {
+        self.ui_density = density;
+        Theme::update(cx, |theme| {
+            theme.font_size = density.font_size();
+        });
+        cx.notify();
+    }
+
+    fn on_toggle_theme(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.set_dark_mode(!self.dark_mode, cx);
+    }
+
+    fn on_clear_console(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.clear_console();
+        self.console_scroll.scroll_to_bottom();
+        if let Some(note) = &self.state.action_note {
+            window.push_notification(Notification::info(note.clone()), cx);
+        } else if let Some(err) = &self.state.action_error {
+            window.push_notification(Notification::error(err.clone()), cx);
+        }
+        cx.notify();
+    }
+
+    fn submit_console_command(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let command = self.command_input.read(cx).value().trim().to_string();
+        if command.is_empty() {
+            return;
+        }
+        self.state.send_command(&command);
+        if self.state.action_error.is_none() {
+            self.command_history.retain(|entry| entry != &command);
+            self.command_history.insert(0, command);
+            self.command_history.truncate(8);
+            self.command_input.update(cx, |state, cx| {
+                state.set_value("", window, cx);
+            });
+            if self.console_auto_scroll {
+                self.console_scroll.scroll_to_bottom();
+            }
+        } else if let Some(err) = &self.state.action_error {
+            window.push_notification(Notification::error(err.clone()), cx);
+        }
+        cx.notify();
+    }
+
+    fn on_send_command(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.submit_console_command(window, cx);
+    }
+
+    fn run_quick_command(&mut self, command: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.send_command(command);
+        if let Some(err) = &self.state.action_error {
+            window.push_notification(Notification::error(err.clone()), cx);
+        } else {
+            window.push_notification(Notification::info(format!("Sent `{command}`")), cx);
+        }
+        cx.notify();
+    }
+
+    fn on_backup(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.state.backup_world();
+        window.push_notification(Notification::info("Creating world backup…"), cx);
         cx.notify();
     }
 
     fn on_refresh_logs(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(path) = self.state.selected_log.clone() {
             self.state.select_log(path);
-            cx.notify();
+        } else if let Some(first) = backend::list_log_files(&self.state.layout).into_iter().next() {
+            self.state.select_log(first);
+        }
+        cx.notify();
+    }
+
+    fn copy_text(&self, label: &str, text: String, window: &mut Window, cx: &mut App) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        window.push_notification(Notification::success(format!("Copied {label}")), cx);
+    }
+
+    fn open_folder(&self, path: std::path::PathBuf, window: &mut Window, cx: &mut App) {
+        if let Err(err) = backend::open_in_file_manager(&path) {
+            window.push_notification(Notification::error(err), cx);
         }
     }
 
-    /// Ask before a destructive player action (kick/ban).
+    fn add_player_from_input(
+        &mut self,
+        action: PlayerAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let name = self.player_name_input.read(cx).value().trim().to_string();
+        self.state.run_player_command(action, &name);
+        if let Some(err) = &self.state.action_error {
+            window.push_notification(Notification::error(err.clone()), cx);
+        } else {
+            self.player_name_input.update(cx, |state, cx| {
+                state.set_value("", window, cx);
+            });
+            window.push_notification(
+                Notification::info(format!("{} {name}", action_word(action))),
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    /// Confirmation dialog built with `Dialog` + explicit `w_full().min_w_0()` containers
+    /// so long filenames or player names wrap cleanly and never overflow.
+    fn open_confirm_dialog(
+        &self,
+        title: impl Into<SharedString>,
+        target_badge: impl Into<SharedString>,
+        body: impl Into<SharedString>,
+        confirm_label: impl Into<SharedString>,
+        danger: bool,
+        on_confirm: impl Fn(&mut CalciteApp, &mut Window, &mut Context<CalciteApp>) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let view = cx.entity().clone();
+        let title: SharedString = title.into();
+        let target_badge: SharedString = target_badge.into();
+        let body: SharedString = body.into();
+        let confirm_label: SharedString = confirm_label.into();
+        let on_confirm = std::rc::Rc::new(on_confirm);
+
+        window.open_dialog(cx, move |dialog, _, app| {
+            let view_for_ok = view.clone();
+            let target = target_badge.clone();
+            let description = body.clone();
+            let ok_label = confirm_label.clone();
+            let on_confirm_ok = on_confirm.clone();
+
+            dialog
+                .centered()
+                .width(px(460.0))
+                .close_button(false)
+                .title(title.clone())
+                .child(
+                    v_flex()
+                        .w_full()
+                        .min_w_0()
+                        .gap_3()
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .min_w_0()
+                                .gap_2()
+                                .items_center()
+                                .px_3()
+                                .py_2()
+                                .rounded(app.theme().radius)
+                                .border_1()
+                                .border_color(if danger {
+                                    app.theme().danger.opacity(0.35)
+                                } else {
+                                    app.theme().border
+                                })
+                                .bg(if danger {
+                                    app.theme().danger.opacity(0.08)
+                                } else {
+                                    app.theme().muted
+                                })
+                                .child(
+                                    Icon::new(if danger {
+                                        IconName::TriangleAlert
+                                    } else {
+                                        IconName::Info
+                                    })
+                                    .text_color(if danger {
+                                        app.theme().danger
+                                    } else {
+                                        app.theme().info
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .whitespace_normal()
+                                        .text_sm()
+                                        .font_medium()
+                                        .child(target),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .whitespace_normal()
+                                .text_sm()
+                                .text_color(app.theme().muted_foreground)
+                                .child(description),
+                        ),
+                )
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("confirm-cancel")
+                                .label("Cancel")
+                                .ghost()
+                                .on_click(|_, window, cx| {
+                                    window.close_dialog(cx);
+                                }),
+                        )
+                        .child(
+                            Button::new("confirm-ok")
+                                .label(ok_label)
+                                .with_variant(if danger {
+                                    ButtonVariant::Danger
+                                } else {
+                                    ButtonVariant::Primary
+                                })
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    let _ = view_for_ok.update(cx, |this, cx| {
+                                        on_confirm_ok(this, window, cx);
+                                    });
+                                }),
+                        ),
+                )
+        });
+    }
+
     fn on_confirm_player_action(
         &mut self,
         action: PlayerAction,
@@ -347,39 +770,41 @@ impl CalciteApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let view = cx.entity().clone();
         let player_for_ok = player.clone();
-        window.open_alert_dialog(cx, move |alert, _, _| {
-            let ok_player = player_for_ok.clone();
-            let ok_view = view.clone();
-            alert
-                .icon(IconName::CircleAlert)
-                .title(format!("{} {player}?", action_word(action)))
-                .description(format!(
-                    "This sends `{} {player}` to the server console.",
-                    action.command()
-                ))
-                .show_cancel(true)
-                .ok_text(action_word(action))
-                .ok_variant(ButtonVariant::Danger)
-                .on_ok(move |_, window: &mut Window, cx: &mut App| {
-                    let _ = ok_view.update(cx, |this, cx| {
-                        this.state.run_player_command(action, &ok_player);
-                        cx.notify();
-                    });
-                    let _ = window;
-                    true
-                })
-        });
+        self.open_confirm_dialog(
+            format!("{} player", action_word(action)),
+            player.clone(),
+            format!(
+                "Sends `{} {player}` to the running Calcite console.",
+                action.command()
+            ),
+            action_word(action),
+            true,
+            move |this, window, cx| {
+                this.state.run_player_command(action, &player_for_ok);
+                if let Some(err) = &this.state.action_error {
+                    window.push_notification(Notification::error(err.clone()), cx);
+                } else {
+                    window.push_notification(
+                        Notification::info(format!("{} {player_for_ok}", action_word(action))),
+                        cx,
+                    );
+                }
+                cx.notify();
+            },
+            window,
+            cx,
+        );
     }
 
-    fn on_add_player(&mut self, action: PlayerAction, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let name = self.player_name_input.read(cx).value().to_string();
-        self.state.run_player_command(action, &name);
-        self.player_name_input.update(cx, |state, cx| {
-            state.set_value("", window, cx);
-        });
-        cx.notify();
+    fn on_add_player(
+        &mut self,
+        action: PlayerAction,
+        _: &ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.add_player_from_input(action, window, cx);
     }
 
     fn on_restore_backup(
@@ -389,26 +814,50 @@ impl CalciteApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let view = cx.entity().clone();
         let name_for_ok = name.clone();
-        window.open_alert_dialog(cx, move |alert, _, _| {
-            let ok_name = name_for_ok.clone();
-            let ok_view = view.clone();
-            alert
-                .icon(IconName::CircleAlert)
-                .title(format!("Restore {name}?"))
-                .description("The current world folder is replaced by this backup. Stop the server first.")
-                .show_cancel(true)
-                .ok_text("Restore")
-                .ok_variant(ButtonVariant::Danger)
-                .on_ok(move |_, _window: &mut Window, cx: &mut App| {
-                    let _ = ok_view.update(cx, |this, cx| {
-                        this.state.restore_backup(ok_name.clone());
-                        cx.notify();
-                    });
-                    true
-                })
-        });
+        self.open_confirm_dialog(
+            "Restore backup",
+            name,
+            "Replaces the current world folder with this snapshot. The server must stay stopped until restore finishes.",
+            "Restore world",
+            true,
+            move |this, window, cx| {
+                this.state.restore_backup(name_for_ok.clone());
+                window.push_notification(
+                    Notification::info(format!("Restoring {name_for_ok}…")),
+                    cx,
+                );
+                cx.notify();
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn on_delete_backup(
+        &mut self,
+        name: String,
+        _: &ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let name_for_ok = name.clone();
+        self.open_confirm_dialog(
+            "Delete backup",
+            name,
+            "Permanently removes this backup archive from disk. The active world is unaffected.",
+            "Delete archive",
+            true,
+            move |this, window, cx| {
+                match this.state.delete_backup(&name_for_ok) {
+                    Ok(note) => window.push_notification(Notification::success(note), cx),
+                    Err(err) => window.push_notification(Notification::error(err), cx),
+                }
+                cx.notify();
+            },
+            window,
+            cx,
+        );
     }
 
     // ---- Setup / import / playit guides ----
@@ -420,24 +869,29 @@ impl CalciteApp {
             let input_for_button = input.clone();
             let view_for_button = view.clone();
             dialog
+                .centered()
+                .width(px(500.0))
                 .title("Import an existing bench")
                 .child(
                     v_flex()
-                        .gap_2()
+                        .w_full()
+                        .min_w_0()
+                        .gap_3()
                         .child(
                             div()
+                                .w_full()
+                                .min_w_0()
+                                .whitespace_normal()
                                 .text_sm()
                                 .text_color(app.theme().muted_foreground)
                                 .child(
-                                    "Folder with jdk25/, mc-test/calcite, mc-test/velocity and playit/. Files are copied; the original folder is left untouched.",
+                                    "Point at a folder containing jdk25/, mc-test/calcite, mc-test/velocity and playit/. Files are copied into the app bench; the source folder stays untouched.",
                                 ),
                         )
-                        .child(Input::new(&input)),
+                        .child(Input::new(&input).w_full()),
                 )
                 .footer(
-                    h_flex()
-                        .gap_2()
-                        .justify_end()
+                    DialogFooter::new()
                         .child(
                             Button::new("import-cancel")
                                 .label("Cancel")
@@ -465,7 +919,7 @@ impl CalciteApp {
         });
     }
 
-    /// Open the Playit.gg setup guide dialog with the current tunnel state.
+    /// Open the Playit.gg setup guide dialog with proper text wrapping.
     fn on_playit_guide(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
         let tunnel = self.state.tunnel_phase;
         let secret_present = backend::BenchLayout::playit_secret_path().is_file();
@@ -474,34 +928,91 @@ impl CalciteApp {
             let view_for_start = view.clone();
             let has_secret = secret_present;
             let state_line = match tunnel {
-                TunnelPhase::NotInstalled => "The Playit.gg daemon (playitd.exe) is not installed yet.",
-                TunnelPhase::NeedsClaim => "The daemon is installed, but the agent is not claimed yet.",
-                TunnelPhase::Stopped => "The agent is claimed and the tunnel is stopped.",
+                TunnelPhase::NotInstalled => {
+                    "The Playit.gg daemon (playitd.exe) is not installed yet."
+                }
+                TunnelPhase::NeedsClaim => {
+                    "The daemon is installed, but the agent is not claimed yet."
+                }
+                TunnelPhase::Stopped => "The agent is claimed and ready to start.",
                 TunnelPhase::Running => "The tunnel is running.",
                 TunnelPhase::Failed => "The last tunnel attempt failed.",
-                TunnelPhase::Starting | TunnelPhase::Stopping => "The tunnel is starting or stopping.",
+                TunnelPhase::Starting | TunnelPhase::Stopping => {
+                    "The tunnel is currently transitioning."
+                }
             };
             dialog
-                .title("Set up the Playit.gg tunnel")
+                .centered()
+                .width(px(520.0))
+                .title("Playit.gg tunnel setup")
                 .child(
                     v_flex()
-                        .gap_2()
+                        .w_full()
+                        .min_w_0()
+                        .gap_3()
                         .child(
                             div()
+                                .w_full()
+                                .min_w_0()
+                                .whitespace_normal()
                                 .text_sm()
                                 .text_color(app.theme().muted_foreground)
                                 .child(state_line),
                         )
-                        .child(steps_row("1", "Run Set up… if playitd.exe is missing, or install the Playit.gg app."))
-                        .child(steps_row("2", "Open playit.gg/claim in a browser and claim the agent (run Playit once to get the link)."))
-                        .child(steps_row("3", "Confirm the secret file exists at %LOCALAPPDATA%\\playit_gg\\playit.toml."))
-                        .child(steps_row("4", "Come back and start the tunnel."))
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .min_w_0()
+                                .gap_2()
+                                .p_3()
+                                .rounded(app.theme().radius)
+                                .border_1()
+                                .border_color(app.theme().border)
+                                .bg(app.theme().muted)
+                                .child(steps_row(
+                                    "1",
+                                    "Run Set up… if playitd.exe is missing, or install the Playit.gg desktop app.",
+                                    app,
+                                ))
+                                .child(steps_row(
+                                    "2",
+                                    "Run Playit once and visit playit.gg/claim in your browser to link the agent.",
+                                    app,
+                                ))
+                                .child(steps_row(
+                                    "3",
+                                    "Confirm the secret file exists at %LOCALAPPDATA%\\playit_gg\\playit.toml.",
+                                    app,
+                                ))
+                                .child(steps_row(
+                                    "4",
+                                    "Start the server and click Start tunnel.",
+                                    app,
+                                )),
+                        )
                         .child(
                             h_flex()
+                                .w_full()
+                                .min_w_0()
                                 .gap_2()
                                 .items_center()
                                 .child(
+                                    Icon::new(if has_secret {
+                                        IconName::CircleCheck
+                                    } else {
+                                        IconName::CircleAlert
+                                    })
+                                    .text_color(if has_secret {
+                                        app.theme().success
+                                    } else {
+                                        app.theme().warning
+                                    }),
+                                )
+                                .child(
                                     div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .whitespace_normal()
                                         .text_sm()
                                         .text_color(if has_secret {
                                             app.theme().success
@@ -509,17 +1020,15 @@ impl CalciteApp {
                                             app.theme().warning
                                         })
                                         .child(if has_secret {
-                                            "Secret file detected"
+                                            "Secret file detected at %LOCALAPPDATA%\\playit_gg\\playit.toml"
                                         } else {
-                                            "Secret file missing"
+                                            "Secret file not found yet at %LOCALAPPDATA%\\playit_gg\\playit.toml"
                                         }),
                                 ),
                         ),
                 )
                 .footer(
-                    h_flex()
-                        .gap_2()
-                        .justify_end()
+                    DialogFooter::new()
                         .when(tunnel == TunnelPhase::NotInstalled, |row| {
                             let view = view_for_start.clone();
                             row.child(
@@ -564,37 +1073,47 @@ impl CalciteApp {
 
     // ---- Config handlers ----
 
-    fn on_save_config(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_save_config(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
         let updates = config_updates(&self.config_controls, cx);
         match self.state.save_server_properties(&updates) {
-            Ok(()) => self.saved_note = Some("Saved. Restart the server to apply.".to_string()),
-            Err(message) => self.saved_note = Some(format!("Couldn't save: {message}")),
+            Ok(()) => {
+                let msg = "Saved changes. Restart the server to apply.";
+                self.saved_note = Some(msg.to_string());
+                window.push_notification(Notification::success(msg), cx);
+            }
+            Err(message) => {
+                self.saved_note = Some(format!("Couldn't save: {message}"));
+                window.push_notification(Notification::error(message), cx);
+            }
         }
         cx.notify();
     }
 
     fn on_reset_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.config_controls = build_config_controls(&self.state, window, cx);
-        self.saved_note = Some("Reset to the saved values.".to_string());
+        self.saved_note = Some("Reset to saved values.".to_string());
+        window.push_notification(Notification::info("Config reset to saved values"), cx);
         cx.notify();
     }
 
-    /// True when the config form differs from the saved files.
-    fn config_dirty(&self, cx: &App) -> bool {
+    fn dirty_config_count(&self, cx: &App) -> usize {
         let current = config_updates(&self.config_controls, cx);
-        current.iter().any(|(key, value)| {
-            let saved = prop_or_velocity(&self.state, key);
-            let saved = if saved.is_empty() {
-                CONFIG_FIELDS
-                    .iter()
-                    .find(|field| field.key == key)
-                    .map(|field| field.default.to_string())
-                    .unwrap_or_default()
-            } else {
-                saved
-            };
-            saved != *value
-        })
+        current
+            .iter()
+            .filter(|(key, value)| {
+                let saved = prop_or_velocity(&self.state, key);
+                let saved = if saved.is_empty() {
+                    CONFIG_FIELDS
+                        .iter()
+                        .find(|field| field.key == key)
+                        .map(|field| field.default.to_string())
+                        .unwrap_or_default()
+                } else {
+                    saved
+                };
+                saved != *value
+            })
+            .count()
     }
 }
 
@@ -606,7 +1125,10 @@ fn prop_or_velocity(state: &BenchState, key: &str) -> String {
     if let Some(velocity_key) = key.strip_prefix("velocity-") {
         let velocity = state.velocity.as_ref();
         return match velocity_key {
-            "bind" => velocity.and_then(|v| v.bind()).unwrap_or("0.0.0.0:25565").to_string(),
+            "bind" => velocity
+                .and_then(|v| v.bind())
+                .unwrap_or("0.0.0.0:25565")
+                .to_string(),
             "online-mode" => velocity
                 .and_then(|v| v.online_mode())
                 .unwrap_or(false)
@@ -629,6 +1151,14 @@ fn prop_or_velocity(state: &BenchState, key: &str) -> String {
                 .unwrap_or_else(|| "lobby".to_string()),
             _ => String::new(),
         };
+    }
+    if let Some(calcite_key) = key.strip_prefix("calcite-") {
+        return state
+            .calcite_properties
+            .as_ref()
+            .and_then(|props| props.get(calcite_key))
+            .map(str::to_string)
+            .unwrap_or_default();
     }
     state
         .server_properties
@@ -718,15 +1248,21 @@ fn action_word(action: PlayerAction) -> &'static str {
     }
 }
 
+fn choice_display_label(raw: &str) -> &str {
+    raw.strip_prefix("minecraft\\:").unwrap_or(raw)
+}
+
 // ---------------------------------------------------------------------------
-// Shared UI pieces
+// Shared UI helpers
 // ---------------------------------------------------------------------------
 
 fn panel(cx: &Context<CalciteApp>) -> Div {
     v_flex()
+        .w_full()
+        .min_w_0()
         .gap_3()
         .p_4()
-        .rounded_lg()
+        .rounded(cx.theme().radius_lg)
         .border_1()
         .border_color(cx.theme().border)
         .bg(cx.theme().group_box)
@@ -734,20 +1270,27 @@ fn panel(cx: &Context<CalciteApp>) -> Div {
 
 fn muted(text: impl Into<SharedString>, cx: &Context<CalciteApp>) -> Div {
     div()
+        .min_w_0()
         .text_sm()
         .text_color(cx.theme().muted_foreground)
         .child(text.into())
 }
 
-fn pill(text: impl Into<SharedString>, color: Hsla, _cx: &Context<CalciteApp>) -> impl IntoElement {
+fn pill(
+    text: impl Into<SharedString>,
+    color: Hsla,
+    cx: &Context<CalciteApp>,
+) -> impl IntoElement {
     div()
+        .flex_shrink_0()
         .px_2()
         .py_0p5()
-        .rounded_full()
+        .rounded(cx.theme().radius_full())
         .bg(color.opacity(0.16))
         .text_color(color)
         .text_xs()
         .font_medium()
+        .whitespace_nowrap()
         .child(text.into())
 }
 
@@ -758,22 +1301,24 @@ fn page_header(
     cx: &Context<CalciteApp>,
 ) -> impl IntoElement {
     h_flex()
-        .items_start()
+        .w_full()
+        .min_w_0()
+        .flex_wrap()
+        .items_center()
         .justify_between()
-        .gap_4()
+        .gap_3()
         .child(
             v_flex()
-                .gap_1()
+                .flex_1()
+                .min_w_48()
+                .gap_0p5()
                 .child(div().text_2xl().font_semibold().child(title.into()))
-                .child(muted(subtitle.into(), cx)),
+                .child(muted(subtitle.into(), cx).whitespace_normal()),
         )
-        .child(right)
+        .child(h_flex().flex_shrink_0().flex_wrap().gap_2().child(right))
 }
 
-fn missing_bench_hint(
-    state: &BenchState,
-    cx: &mut Context<CalciteApp>,
-) -> impl IntoElement {
+fn missing_bench_hint(state: &BenchState, cx: &mut Context<CalciteApp>) -> impl IntoElement {
     let missing: Vec<&str> = state
         .components()
         .into_iter()
@@ -783,31 +1328,46 @@ fn missing_bench_hint(
     let missing_text = if missing.is_empty() {
         "The bench is not set up yet.".to_string()
     } else {
-        format!("Missing: {}", missing.join(", "))
+        format!("Missing components: {}", missing.join(", "))
     };
     h_flex()
-        .gap_2()
+        .w_full()
+        .min_w_0()
+        .gap_3()
         .items_center()
         .justify_between()
         .px_4()
         .py_2()
-        .rounded_md()
-        .bg(cx.theme().warning.opacity(0.12))
+        .rounded(cx.theme().radius)
+        .border_1()
+        .border_color(cx.theme().warning.opacity(0.35))
+        .bg(cx.theme().warning.opacity(0.10))
         .child(
             h_flex()
+                .flex_1()
+                .min_w_0()
                 .gap_2()
                 .items_center()
-                .child(IconName::CircleAlert)
-                .child(muted(missing_text, cx)),
+                .child(Icon::new(IconName::TriangleAlert).text_color(cx.theme().warning))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .text_sm()
+                        .child(missing_text),
+                ),
         )
         .child(
             h_flex()
+                .flex_shrink_0()
                 .gap_2()
                 .child(
                     Button::new("banner-setup")
                         .label("Set up…")
-                        .outline()
+                        .primary()
                         .xsmall()
+                        .disabled(state.phase.is_busy())
                         .on_click(cx.listener(CalciteApp::on_setup)),
                 )
                 .child(
@@ -815,6 +1375,7 @@ fn missing_bench_hint(
                         .label("Import…")
                         .outline()
                         .xsmall()
+                        .disabled(state.phase.is_busy())
                         .on_click(cx.listener(CalciteApp::on_import)),
                 ),
         )
@@ -825,47 +1386,91 @@ fn empty_state(
     title: &'static str,
     message: impl Into<SharedString>,
     actions: impl IntoElement,
-    cx: &Context<CalciteApp>,
+    _cx: &Context<CalciteApp>,
 ) -> impl IntoElement {
-    v_flex()
-        .gap_3()
-        .items_center()
-        .py_8()
-        .child(div().text_color(cx.theme().muted_foreground).child(icon))
-        .child(div().font_medium().child(title))
-        .child(muted(message.into(), cx))
-        .child(actions)
+    Empty::new()
+        .header(
+            EmptyHeader::new()
+                .media(
+                    EmptyMedia::new()
+                        .with_variant(EmptyMediaVariant::Icon)
+                        .child(Icon::new(icon)),
+                )
+                .title(EmptyTitle::new().child(title))
+                .description(EmptyDescription::new().child(message.into())),
+        )
+        .content(EmptyContent::new().child(actions))
 }
 
-fn sparkline(history: &MetricsHistory, color: Hsla, _cx: &Context<CalciteApp>) -> impl IntoElement {
+fn sparkline(history: &MetricsHistory, color: Hsla, cx: &Context<CalciteApp>) -> impl IntoElement {
+    const SLOTS: usize = 30;
     let samples: Vec<f32> = history.samples().iter().copied().collect();
+    let pad = SLOTS.saturating_sub(samples.len());
     h_flex()
+        .w_full()
         .gap_0p5()
         .items_end()
         .h_8()
-        .children(samples.into_iter().map(|value| {
-            // Height is data-driven geometry, expressed as a share of the bar
-            // lane so it still scales with the rem-based canvas.
-            let fraction = (value.clamp(0.0, 100.0) / 100.0).max(0.06);
+        .children((0..pad).map(|_| {
             div()
-                .w_1()
+                .flex_1()
+                .h(relative(0.08))
+                .rounded_sm()
+                .bg(cx.theme().muted)
+        }))
+        .children(samples.into_iter().map(|value| {
+            let fraction = (value.clamp(0.0, 100.0) / 100.0).max(0.08);
+            div()
+                .flex_1()
                 .h(relative(fraction))
                 .rounded_sm()
-                .bg(color.opacity(0.65))
+                .bg(color.opacity(0.75))
         }))
 }
 
-fn steps_row(step: &'static str, text: &'static str) -> impl IntoElement {
+fn steps_row(step: &'static str, text: &'static str, app: &App) -> impl IntoElement {
     h_flex()
-        .gap_2()
+        .w_full()
+        .min_w_0()
+        .gap_2p5()
         .items_start()
-        .child(div().text_xs().font_semibold().child(step))
-        .child(div().text_sm().child(text))
+        .child(
+            div()
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .justify_center()
+                .size_5()
+                .rounded(app.theme().radius_full())
+                .bg(app.theme().primary.opacity(0.16))
+                .text_color(app.theme().primary)
+                .text_xs()
+                .font_semibold()
+                .child(step),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .whitespace_normal()
+                .text_sm()
+                .child(text),
+        )
 }
+
+// ---------------------------------------------------------------------------
+// Root render
+// ---------------------------------------------------------------------------
 
 impl Render for CalciteApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let content = self.render_page(cx);
+        let active_error = self
+            .state
+            .error
+            .clone()
+            .filter(|err| self.dismissed_error.as_ref() != Some(err));
+
         h_flex()
             .items_stretch()
             .size_full()
@@ -876,22 +1481,24 @@ impl Render for CalciteApp {
                 v_flex()
                     .flex_1()
                     .min_w_0()
+                    .min_h_0()
                     .h_full()
                     .child(self.render_header(cx))
-                    .when(self.state.error.is_some(), |root| {
-                        root.child(self.render_error(cx))
+                    .when_some(active_error, |root, message| {
+                        root.child(self.render_error(message, cx))
                     })
                     .when(self.state.is_setting_up(), |root| {
                         root.child(self.render_setup_progress(cx))
                     })
                     .when(!self.state.layout.is_ready(), |root| {
                         let hint = missing_bench_hint(&self.state, cx).into_any_element();
-                        root.child(div().px_4().pt_3().child(hint))
+                        root.child(div().w_full().min_w_0().px_5().pt_3().child(hint))
                     })
                     .child(
                         div()
                             .flex_1()
                             .min_h_0()
+                            .min_w_0()
                             .overflow_hidden()
                             .child(content),
                     )
@@ -907,153 +1514,251 @@ impl Render for CalciteApp {
 impl CalciteApp {
     fn render_sidebar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let online = self.state.players_online.len();
-        v_flex()
-            .w_64()
-            .h_full()
-            .p_3()
-            .gap_4()
-            .border_r_1()
-            .border_color(cx.theme().border)
-            .bg(cx.theme().sidebar)
-            .child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .px_2()
-                    .py_1()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .size_8()
-                            .rounded_md()
-                            .bg(cx.theme().primary.opacity(0.16))
-                            .text_color(cx.theme().primary)
-                            .child(IconName::Globe),
-                    )
-                    .child(
-                        v_flex()
-                            .gap_0p5()
-                            .child(div().font_semibold().child("Calcite Server"))
-                            .child(muted("Calcite 26.3 · Velocity", cx)),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .gap_1()
-                    .child(
-                        div()
-                            .px_2()
-                            .text_xs()
-                            .font_medium()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("SERVER"),
-                    )
-                    .children([Page::Overview, Page::Console, Page::Players, Page::World].into_iter().map(|page| {
-                        self.nav_button(page, cx).into_any_element()
-                    })),
-            )
-            .child(
-                v_flex()
-                    .gap_1()
-                    .child(
-                        div()
-                            .px_2()
-                            .text_xs()
-                            .font_medium()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("SYSTEM"),
-                    )
-                    .children([Page::Config, Page::Logs].into_iter().map(|page| {
-                        self.nav_button(page, cx).into_any_element()
-                    })),
-            )
-            .child(div().flex_1())
-            .child(
-                v_flex()
-                    .gap_2()
-                    .px_2()
-                    .py_2()
-                    .rounded_md()
-                    .bg(cx.theme().muted)
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .justify_between()
-                            .child(self.tunnel_status_row(cx))
-                            .child(
-                                self.tunnel_button(cx),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .justify_between()
-                            .child(muted("Playit.gg", cx))
-                            .child(
-                                Button::new("playit-guide")
-                                    .label("Guide…")
-                                    .ghost()
-                                    .xsmall()
-                                    .on_click(cx.listener(Self::on_playit_guide)),
-                            ),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .gap_1()
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                Button::new("theme-toggle")
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(if self.dark_mode {
-                                        IconName::Moon
-                                    } else {
-                                        IconName::Sun
-                                    })
-                                    .label(if self.dark_mode { "Dark" } else { "Light" })
-                                    .tooltip("Switch theme")
-                                    .on_click(cx.listener(Self::on_toggle_theme)),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(format!("{online} online")),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(self.state.root_display()),
-                    ),
-            )
-    }
+        let (lag_count, _) = backend::lag_summary(&self.state.console);
+        let collapsed = self.sidebar_collapsed;
 
-    fn nav_button(&mut self, page: Page, cx: &mut Context<Self>) -> impl IntoElement {
-        Button::new(format!("nav-{}", page.label()))
-            .ghost()
-            .selected(self.page == page)
-            .icon(page.icon())
-            .label(page.label())
+        let nav_item = |page: Page, badge_count: Option<usize>, cx: &mut Context<Self>| {
+            let mut item = SidebarMenuItem::new(page.label())
+                .id(format!("nav-{}", page.label()))
+                .icon(page.icon())
+                .active(self.page == page)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.page = page;
+                    if page == Page::Console && this.console_auto_scroll {
+                        this.console_scroll.scroll_to_bottom();
+                    }
+                    cx.notify();
+                }));
+            if let Some(count) = badge_count.filter(|c| *c > 0) {
+                let text_color = if page == Page::Console {
+                    cx.theme().warning
+                } else {
+                    cx.theme().primary
+                };
+                item = item.suffix(move |_, _| {
+                    div()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded_full()
+                        .bg(text_color.opacity(0.16))
+                        .text_color(text_color)
+                        .text_xs()
+                        .font_medium()
+                        .child(count.to_string())
+                });
+            }
+            item
+        };
+
+        let header = h_flex()
             .w_full()
-            .justify_start()
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.page = page;
-                if page == Page::Console {
-                    this.console_scroll.scroll_to_bottom();
-                }
-                cx.notify();
-            }))
+            .min_w_0()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .when(!collapsed, |row| {
+                row.child(
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_shrink_0()
+                                .items_center()
+                                .justify_center()
+                                .size_8()
+                                .rounded(cx.theme().radius)
+                                .bg(cx.theme().primary.opacity(0.16))
+                                .text_color(cx.theme().primary)
+                                .child(Icon::new(IconName::Globe)),
+                        )
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .font_semibold()
+                                        .text_sm()
+                                        .child("Calcite Server"),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child("Calcite 26.3 · Velocity"),
+                                ),
+                        ),
+                )
+            })
+            .child(
+                SidebarToggleButton::new()
+                    .collapsed(collapsed)
+                    .accessibility_label(if collapsed {
+                        "Expand sidebar"
+                    } else {
+                        "Collapse sidebar"
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.sidebar_collapsed = !this.sidebar_collapsed;
+                        cx.notify();
+                    })),
+            );
+
+        let footer = if collapsed {
+            v_flex()
+                .w_full()
+                .items_center()
+                .gap_2()
+                .child(
+                    Button::new("sidebar-theme-icon")
+                        .ghost()
+                        .small()
+                        .icon(if self.dark_mode {
+                            IconName::Moon
+                        } else {
+                            IconName::Sun
+                        })
+                        .tooltip("Switch light/dark theme")
+                        .on_click(cx.listener(Self::on_toggle_theme)),
+                )
+                .child(
+                    Button::new("sidebar-guide-icon")
+                        .ghost()
+                        .small()
+                        .icon(IconName::Network)
+                        .tooltip("Playit.gg tunnel")
+                        .on_click(cx.listener(Self::on_playit_guide)),
+                )
+                .into_any_element()
+        } else {
+            let root_path = self.state.root_display();
+            let root_for_open = self.state.layout.root().to_path_buf();
+            v_flex()
+                .w_full()
+                .min_w_0()
+                .gap_2p5()
+                .child(
+                    v_flex()
+                        .w_full()
+                        .min_w_0()
+                        .gap_2()
+                        .p_2p5()
+                        .rounded(cx.theme().radius)
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .bg(cx.theme().background.opacity(0.6))
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .min_w_0()
+                                .gap_2()
+                                .items_center()
+                                .justify_between()
+                                .child(self.tunnel_status_row(cx))
+                                .child(self.tunnel_button(cx)),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .min_w_0()
+                                .gap_2()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child("Playit.gg"),
+                                )
+                                .child(
+                                    Button::new("playit-guide")
+                                        .label("Guide…")
+                                        .ghost()
+                                        .xsmall()
+                                        .on_click(cx.listener(Self::on_playit_guide)),
+                                ),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .gap_2()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            Button::new("theme-toggle")
+                                .ghost()
+                                .xsmall()
+                                .icon(if self.dark_mode {
+                                    IconName::Moon
+                                } else {
+                                    IconName::Sun
+                                })
+                                .label(if self.dark_mode { "Dark" } else { "Light" })
+                                .tooltip("Switch theme")
+                                .on_click(cx.listener(Self::on_toggle_theme)),
+                        )
+                        .child(
+                            Button::new("open-bench-folder")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::FolderOpen)
+                                .label("Bench")
+                                .tooltip("Open bench folder")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_folder(root_for_open.clone(), window, cx);
+                                })),
+                        ),
+                )
+                .child({
+                    let tip = root_path.clone();
+                    div()
+                        .id("bench-root-path")
+                        .w_full()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                        .child(root_path)
+                })
+                .into_any_element()
+        };
+
+        Sidebar::new("app-sidebar")
+            .w(px(252.0))
+            .collapsible(SidebarCollapsible::Icon)
+            .collapsed(collapsed)
+            .header(header)
+            .child(
+                SidebarGroup::new("SERVER").child(
+                    SidebarMenu::new()
+                        .child(nav_item(Page::Overview, None, cx))
+                        .child(nav_item(
+                            Page::Console,
+                            (lag_count > 0).then_some(lag_count),
+                            cx,
+                        ))
+                        .child(nav_item(Page::Players, Some(online), cx))
+                        .child(nav_item(Page::World, None, cx)),
+                ),
+            )
+            .child(
+                SidebarGroup::new("SYSTEM").child(
+                    SidebarMenu::new()
+                        .child(nav_item(Page::Config, None, cx))
+                        .child(nav_item(Page::Logs, None, cx)),
+                ),
+            )
+            .footer(footer)
     }
 
     fn tunnel_status_row(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -1067,10 +1772,12 @@ impl CalciteApp {
             TunnelPhase::Stopped => ("Tunnel off", cx.theme().muted_foreground),
         };
         h_flex()
+            .flex_1()
+            .min_w_0()
             .gap_2()
             .items_center()
-            .child(div().size_2().rounded_full().bg(color))
-            .child(div().text_sm().child(text))
+            .child(div().flex_shrink_0().size_2().rounded_full().bg(color))
+            .child(div().min_w_0().truncate().text_sm().child(text))
     }
 
     fn tunnel_button(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -1106,20 +1813,34 @@ impl CalciteApp {
             Phase::Stopped => ("Stopped", cx.theme().muted_foreground),
             Phase::NeedsSetup => ("Not set up", cx.theme().warning),
             Phase::Failed => ("Failed", cx.theme().danger),
-            Phase::SettingUp | Phase::Starting | Phase::Stopping => ("Working", cx.theme().info),
+            Phase::SettingUp | Phase::Starting | Phase::Stopping => ("Working…", cx.theme().info),
         };
         let busy = phase.is_busy();
         let ready = self.state.layout.is_ready();
         let running = phase.is_running();
+        let bind = self
+            .state
+            .velocity
+            .as_ref()
+            .and_then(|v| v.bind())
+            .unwrap_or("0.0.0.0:25565")
+            .to_string();
+        let (lag_count, _) = backend::lag_summary(&self.state.console);
+
         h_flex()
+            .w_full()
+            .min_w_0()
             .items_center()
             .justify_between()
+            .gap_3()
             .px_5()
             .py_3()
             .border_b_1()
             .border_color(cx.theme().border)
             .child(
                 h_flex()
+                    .flex_1()
+                    .min_w_0()
                     .gap_2()
                     .items_center()
                     .child(pill(label, color, cx))
@@ -1130,15 +1851,54 @@ impl CalciteApp {
                             .map(|started| format_uptime(started.elapsed()))
                             .unwrap_or_default();
                         row.child(muted(format!("up {uptime}"), cx))
+                    })
+                    .child(
+                        Button::new("header-copy-bind")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Copy)
+                            .label(bind.clone())
+                            .tooltip("Copy proxy address")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.copy_text("proxy address", bind.clone(), window, cx);
+                            })),
+                    )
+                    .when(lag_count > 0, |row| {
+                        row.child(
+                            Button::new("header-lag-jump")
+                                .warning()
+                                .xsmall()
+                                .icon(IconName::TriangleAlert)
+                                .label(format!("{lag_count} lag"))
+                                .tooltip("Inspect lag warnings in Console")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.page = Page::Console;
+                                    this.console_filter = ConsoleFilter::WarnError;
+                                    cx.notify();
+                                })),
+                        )
                     }),
             )
             .child(
                 h_flex()
+                    .flex_shrink_0()
                     .gap_2()
                     .items_center()
+                    .when(running, |row| {
+                        row.child(
+                            Button::new("header-save-all")
+                                .label("Save world")
+                                .outline()
+                                .small()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.run_quick_command("save-all", window, cx);
+                                })),
+                        )
+                    })
                     .child(
                         Button::new("start")
                             .label("Start")
+                            .icon(IconName::Play)
                             .primary()
                             .small()
                             .disabled(!ready || running || busy)
@@ -1147,6 +1907,7 @@ impl CalciteApp {
                     .child(
                         Button::new("restart")
                             .label("Restart")
+                            .icon(IconName::RotateCw)
                             .outline()
                             .small()
                             .disabled(!running || busy)
@@ -1155,6 +1916,7 @@ impl CalciteApp {
                     .child(
                         Button::new("stop")
                             .label("Stop")
+                            .icon(IconName::Square)
                             .danger()
                             .small()
                             .disabled(!running || busy)
@@ -1163,46 +1925,62 @@ impl CalciteApp {
             )
     }
 
-    fn render_footer(&mut self, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_footer(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let phase = self.state.phase.label();
-        let bind = self
-            .state
-            .velocity
-            .as_ref()
-            .and_then(|velocity| velocity.bind())
-            .unwrap_or("—")
-            .to_string();
+        let online = self.state.players_online.len();
+        let max_players = prop_or_velocity(&self.state, "max-players");
+        let max_label = if max_players.is_empty() {
+            "20".to_string()
+        } else {
+            max_players
+        };
+        let drive = if self.state.sys_metrics.disk_drive.is_empty() {
+            String::new()
+        } else {
+            format!(" · {}", self.state.sys_metrics.disk_drive)
+        };
         StatusBar::new()
-            .left(Label::new(phase).text_sm())
+            .left(
+                h_flex()
+                    .gap_3()
+                    .items_center()
+                    .child(Label::new(phase).text_xs())
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!("{online}/{max_label} players{drive}")),
+                    ),
+            )
             .right(
                 h_flex()
                     .gap_3()
-                    .child(Label::new(bind).text_sm())
-                    .child(Label::new(format!("v{}", env!("CARGO_PKG_VERSION"))).text_sm()),
+                    .items_center()
+                    .child(Label::new(format!("v{}", env!("CARGO_PKG_VERSION"))).text_xs()),
             )
     }
 
-    fn render_error(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let message = self.state.error.clone().unwrap_or_default();
-        h_flex()
-            .gap_2()
-            .items_center()
-            .px_5()
-            .py_2()
-            .bg(cx.theme().danger)
-            .text_color(cx.theme().danger_foreground)
-            .child(Label::new(message))
+    fn render_error(&mut self, message: String, cx: &mut Context<Self>) -> impl IntoElement {
+        let message_for_close = message.clone();
+        div().w_full().min_w_0().px_5().pt_3().child(
+            Alert::error("app-error-banner", message)
+                .small()
+                .on_close(cx.listener(move |this, _, _, cx| {
+                    this.dismissed_error = Some(message_for_close.clone());
+                    cx.notify();
+                })),
+        )
     }
 
-    fn render_setup_progress(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        h_flex()
-            .gap_2()
-            .items_center()
-            .px_5()
-            .py_2()
-            .child(IconName::LoaderCircle)
-            .child(Label::new(self.state.setup_step.clone()))
-            .child(muted(self.state.setup_detail.clone(), cx))
+    fn render_setup_progress(&mut self, _cx: &mut Context<Self>) -> impl IntoElement {
+        div().w_full().min_w_0().px_5().pt_3().child(
+            Alert::info(
+                "setup-progress-banner",
+                format!("{}: {}", self.state.setup_step, self.state.setup_detail),
+            )
+            .small()
+            .icon(IconName::LoaderCircle),
+        )
     }
 }
 
@@ -1222,10 +2000,10 @@ impl CalciteApp {
         }
     }
 
-    /// A card showing one live resource with a progress bar and sparkline.
     fn metric_card(
         &self,
         id: &'static str,
+        icon: IconName,
         label: &'static str,
         value: String,
         detail: String,
@@ -1238,24 +2016,41 @@ impl CalciteApp {
             Some(v) if v >= 75.0 => cx.theme().warning,
             _ => cx.theme().primary,
         };
-        let pct_text = pct.map(|v| format!("{v:.0}%")).unwrap_or_else(|| "—".to_string());
+        let pct_text = pct
+            .map(|v| format!("{v:.0}%"))
+            .unwrap_or_else(|| "—".to_string());
         let mut card = panel(cx).flex_1().min_w_0();
         card = card
             .child(
                 h_flex()
+                    .w_full()
+                    .min_w_0()
                     .items_center()
                     .justify_between()
-                    .child(div().text_sm().text_color(cx.theme().muted_foreground).child(label))
-                    .child(div().text_sm().font_medium().child(pct_text)),
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .min_w_0()
+                            .gap_2()
+                            .items_center()
+                            .child(Icon::new(icon).text_color(cx.theme().muted_foreground))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(label),
+                            ),
+                    )
+                    .child(pill(pct_text, bar_color, cx)),
             )
-            .child(div().text_2xl().font_semibold().child(value))
+            .child(div().text_2xl().font_semibold().truncate().child(value))
             .child(
                 Progress::new(id)
                     .value(pct.unwrap_or(0.0))
                     .color(bar_color)
                     .w_full(),
             )
-            .child(muted(detail, cx));
+            .child(muted(detail, cx).truncate());
         if let Some(history) = history {
             card = card.child(sparkline(history, bar_color, cx));
         }
@@ -1264,14 +2059,20 @@ impl CalciteApp {
 
     fn render_overview(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let phase = self.state.phase;
+        let running = phase.is_running();
         let online = self.state.players_online.len();
         let max_players = prop_or_velocity(&self.state, "max-players");
+        let max_players_display = if max_players.is_empty() {
+            "20".to_string()
+        } else {
+            max_players
+        };
         let uptime = self
             .state
             .started_at
             .map(|started| format_uptime(started.elapsed()))
             .unwrap_or_else(|| "—".to_string());
-        let (lag_count, _) = backend::lag_summary(&self.state.console);
+        let (lag_count, last_lag) = backend::lag_summary(&self.state.console);
         let world_size = backend::format_bytes(self.state.world_bytes);
         let components = self.state.components();
         let metrics = self.state.sys_metrics.clone();
@@ -1279,171 +2080,334 @@ impl CalciteApp {
         let cpu_pct = metrics.cpu_pct;
         let ram_pct = metrics.ram_pct();
         let disk_pct = metrics.disk_pct();
-        let cpu_value = cpu_pct.map(|v| format!("{v:.0}%")).unwrap_or_else(|| "—".to_string());
+        let cpu_value = cpu_pct
+            .map(|v| format!("{v:.0}%"))
+            .unwrap_or_else(|| "—".to_string());
         let ram_value = metrics
             .ram_used_bytes
             .map(backend::format_bytes)
             .unwrap_or_else(|| "—".to_string());
         let ram_detail = match (metrics.ram_used_bytes, metrics.ram_total_bytes) {
-            (Some(used), Some(total)) => format!("{} of {}", backend::format_bytes(used), backend::format_bytes(total)),
-            _ => "Unavailable".to_string(),
+            (Some(used), Some(total)) => {
+                format!("{} of {}", backend::format_bytes(used), backend::format_bytes(total))
+            }
+            _ => "Sampling memory…".to_string(),
         };
         let disk_value = match (metrics.disk_used_bytes, metrics.disk_total_bytes) {
-            (Some(used), Some(total)) => format!("{} / {}", backend::format_bytes(used), backend::format_bytes(total)),
+            (Some(used), Some(total)) => {
+                format!("{} / {}", backend::format_bytes(used), backend::format_bytes(total))
+            }
             _ => "—".to_string(),
         };
         let disk_detail = if metrics.disk_drive.is_empty() {
-            "Unavailable".to_string()
+            "Sampling disk…".to_string()
         } else {
             format!("{} drive · world {}", metrics.disk_drive, world_size)
         };
         let cpu_history = self.state.cpu_history.clone();
         let ram_history = self.state.ram_history.clone();
 
-        v_flex()
-            .gap_4()
-            .p_5()
-            .child(page_header(
-                "Overview",
-                "Live state of your Calcite server",
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .when(lag_count > 0, |row| {
-                        row.child(pill(format!("{lag_count} lag warnings"), cx.theme().warning, cx))
-                    })
-                    .child(pill(phase.label(), phase_color(phase, cx), cx)),
-                cx,
-            ))
+        let proxy_bind = prop_or_velocity(&self.state, "velocity-bind");
+        let lobby_target = prop_or_velocity(&self.state, "velocity-lobby");
+        let motd = self
+            .state
+            .server_properties
+            .as_ref()
+            .and_then(|props| props.get("motd"))
+            .filter(|m| !m.is_empty())
+            .unwrap_or("A Minecraft Server")
+            .to_string();
+
+        div()
+            .id("overview-scroll")
+            .size_full()
+            .overflow_y_scrollbar()
             .child(
-                h_flex()
+                v_flex()
+                    .w_full()
+                    .min_w_0()
                     .gap_4()
-                    .items_stretch()
-                    .child(self.metric_card(
-                        "cpu-bar",
-                        "CPU",
-                        cpu_value,
-                        "machine-wide load".to_string(),
-                        cpu_pct,
-                        Some(&cpu_history),
+                    .p_5()
+                    .child(page_header(
+                        "Overview",
+                        "Live telemetry, server controls and bench health",
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(pill(phase.label(), phase_color(phase, cx), cx)),
                         cx,
                     ))
-                    .child(self.metric_card(
-                        "ram-bar",
-                        "Memory",
-                        ram_value,
-                        ram_detail,
-                        ram_pct,
-                        Some(&ram_history),
-                        cx,
-                    ))
-                    .child(self.metric_card(
-                        "disk-bar",
-                        "Storage",
-                        disk_value,
-                        disk_detail,
-                        disk_pct,
-                        None,
-                        cx,
-                    )),
-            )
-            .child(
-                h_flex()
-                    .gap_4()
-                    .items_start()
                     .child(
-                        panel(cx)
-                            .flex_1()
+                        h_flex()
+                            .w_full()
                             .min_w_0()
-                            .child(div().font_semibold().child("Server"))
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .items_center()
-                                    .child(muted(format!("{online} / {max_players} players"), cx))
-                                    .child(muted(format!("uptime {uptime}"), cx)),
-                            )
-                            .child(muted(
-                                self.state
-                                    .server_properties
-                                    .as_ref()
-                                    .and_then(|props| props.get("motd"))
-                                    .unwrap_or("No MOTD set")
-                                    .to_string(),
+                            .gap_4()
+                            .items_stretch()
+                            .child(self.metric_card(
+                                "cpu-bar",
+                                IconName::Cpu,
+                                "CPU",
+                                cpu_value,
+                                "Machine-wide processor load".to_string(),
+                                cpu_pct,
+                                Some(&cpu_history),
                                 cx,
                             ))
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .child(
-                                        Button::new("backup-quick")
-                                            .label("Back up world")
-                                            .outline()
-                                            .small()
-                                            .disabled(self.state.backup_busy)
-                                            .on_click(cx.listener(Self::on_backup)),
-                                    )
-                                    .when(!self.state.layout.is_ready(), |row| {
-                                        row.child(
-                                            Button::new("overview-setup")
-                                                .label("Set up…")
-                                                .outline()
-                                                .small()
-                                                .disabled(self.state.phase.is_busy())
-                                                .on_click(cx.listener(Self::on_setup)),
-                                        )
-                                        .child(
-                                            Button::new("overview-import")
-                                                .label("Import…")
-                                                .outline()
-                                                .small()
-                                                .disabled(self.state.phase.is_busy())
-                                                .on_click(cx.listener(Self::on_import)),
-                                        )
-                                    }),
-                            ),
+                            .child(self.metric_card(
+                                "ram-bar",
+                                IconName::MemoryStick,
+                                "Memory",
+                                ram_value,
+                                ram_detail,
+                                ram_pct,
+                                Some(&ram_history),
+                                cx,
+                            ))
+                            .child(self.metric_card(
+                                "disk-bar",
+                                IconName::HardDrive,
+                                "Storage",
+                                disk_value,
+                                disk_detail,
+                                disk_pct,
+                                None,
+                                cx,
+                            )),
                     )
-                    .child(self.render_playit_panel(cx)),
-            )
-            .child(
-                panel(cx)
-                    .child(div().font_semibold().child("Bench components"))
-                    .children(components.into_iter().map(|component| {
-                        let (tone, status) = if component.present {
-                            (cx.theme().success, "Ready")
-                        } else {
-                            (cx.theme().warning, "Missing")
-                        };
+                    .child(
                         h_flex()
-                            .gap_3()
-                            .items_center()
-                            .justify_between()
+                            .w_full()
+                            .min_w_0()
+                            .gap_4()
+                            .items_stretch()
                             .child(
-                                h_flex()
-                                    .gap_2()
-                                    .items_center()
+                                panel(cx)
+                                    .flex_1()
+                                    .min_w_0()
+                                    .justify_between()
                                     .child(
-                                        div()
-                                            .text_color(if component.present {
-                                                cx.theme().success
-                                            } else {
-                                                cx.theme().warning
-                                            })
-                                            .child(if component.present {
-                                                IconName::CircleCheck
-                                            } else {
-                                                IconName::CircleAlert
+                                        v_flex()
+                                            .w_full()
+                                            .min_w_0()
+                                            .gap_2()
+                                            .child(
+                                                h_flex()
+                                                    .w_full()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .child(
+                                                        div()
+                                                            .font_semibold()
+                                                            .child("Server & endpoints"),
+                                                    )
+                                                    .child(muted(format!("Uptime {uptime}"), cx)),
+                                            )
+                                            .child(detail_row(
+                                                "Players",
+                                                format!("{online} / {max_players_display}"),
+                                                cx,
+                                            ))
+                                            .child(detail_row("MOTD", motd, cx))
+                                            .child(
+                                                h_flex()
+                                                    .w_full()
+                                                    .min_w_0()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap_2()
+                                                    .py_0p5()
+                                                    .child(muted("Velocity proxy", cx))
+                                                    .child(
+                                                        h_flex()
+                                                            .min_w_0()
+                                                            .gap_1()
+                                                            .items_center()
+                                                            .child(
+                                                                div()
+                                                                    .min_w_0()
+                                                                    .truncate()
+                                                                    .text_sm()
+                                                                    .font_family(
+                                                                        cx.theme()
+                                                                            .mono_font_family
+                                                                            .clone(),
+                                                                    )
+                                                                    .child(proxy_bind.clone()),
+                                                            )
+                                                            .child(
+                                                                Button::new("copy-proxy-bind")
+                                                                    .ghost()
+                                                                    .xsmall()
+                                                                    .icon(IconName::Copy)
+                                                                    .tooltip("Copy proxy bind")
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, window, cx| {
+                                                                            this.copy_text(
+                                                                                "proxy bind",
+                                                                                proxy_bind.clone(),
+                                                                                window,
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    )),
+                                                            ),
+                                                    ),
+                                            )
+                                            .child(detail_row("Calcite backend", lobby_target, cx))
+                                            .when_some(last_lag, |col, lag| {
+                                                col.child(
+                                                    div()
+                                                        .w_full()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .text_xs()
+                                                        .text_color(cx.theme().warning)
+                                                        .child(format!("{lag_count} lag warnings · {lag}")),
+                                                )
                                             }),
                                     )
                                     .child(
-                                        v_flex()
-                                            .gap_0p5()
-                                            .child(div().child(component.name.to_string()))
-                                            .child(muted(component.hint.to_string(), cx)),
+                                        h_flex()
+                                            .w_full()
+                                            .flex_wrap()
+                                            .gap_2()
+                                            .pt_2()
+                                            .child(
+                                                Button::new("overview-console")
+                                                    .label("Open Console")
+                                                    .outline()
+                                                    .small()
+                                                    .icon(IconName::SquareTerminal)
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.page = Page::Console;
+                                                        if this.console_auto_scroll {
+                                                            this.console_scroll.scroll_to_bottom();
+                                                        }
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("backup-quick")
+                                                    .label(if self.state.backup_busy {
+                                                        "Backing up…"
+                                                    } else {
+                                                        "Back up world"
+                                                    })
+                                                    .outline()
+                                                    .small()
+                                                    .disabled(self.state.backup_busy)
+                                                    .on_click(cx.listener(Self::on_backup)),
+                                            )
+                                            .when(running, |row| {
+                                                row.child(
+                                                    Button::new("overview-save-all")
+                                                        .label("Save-all")
+                                                        .ghost()
+                                                        .small()
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                this.run_quick_command(
+                                                                    "save-all", window, cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                )
+                                            }),
                                     ),
                             )
-                            .child(pill(status, tone, cx))
-                    })),
+                            .child(self.render_playit_panel(cx)),
+                    )
+                    .child(
+                        GroupBox::new()
+                            .id("bench-components-box")
+                            .fill()
+                            .title(
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_between()
+                                    .child("Bench components")
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .child(
+                                                Button::new("components-setup")
+                                                    .label("Set up / Repair…")
+                                                    .outline()
+                                                    .xsmall()
+                                                    .disabled(self.state.phase.is_busy())
+                                                    .on_click(cx.listener(Self::on_setup)),
+                                            )
+                                            .child(
+                                                Button::new("components-import")
+                                                    .label("Import…")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .disabled(self.state.phase.is_busy())
+                                                    .on_click(cx.listener(Self::on_import)),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                v_flex().w_full().min_w_0().gap_2().children(
+                                    components.into_iter().enumerate().map(|(ix, component)| {
+                                        let (tone, status) = if component.present {
+                                            (cx.theme().success, "Ready")
+                                        } else {
+                                            (cx.theme().warning, "Missing")
+                                        };
+                                        v_flex()
+                                            .w_full()
+                                            .min_w_0()
+                                            .when(ix > 0, |col| {
+                                                col.child(Separator::horizontal().color(cx.theme().border))
+                                            })
+                                            .child(
+                                                h_flex()
+                                                    .w_full()
+                                                    .min_w_0()
+                                                    .gap_3()
+                                                    .pt_1()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .child(
+                                                        h_flex()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .gap_2p5()
+                                                            .items_center()
+                                                            .child(
+                                                                Icon::new(if component.present {
+                                                                    IconName::CircleCheck
+                                                                } else {
+                                                                    IconName::CircleAlert
+                                                                })
+                                                                .text_color(tone),
+                                                            )
+                                                            .child(
+                                                                v_flex()
+                                                                    .flex_1()
+                                                                    .min_w_0()
+                                                                    .gap_0p5()
+                                                                    .child(
+                                                                        div()
+                                                                            .text_sm()
+                                                                            .font_medium()
+                                                                            .truncate()
+                                                                            .child(component.name),
+                                                                    )
+                                                                    .child(
+                                                                        muted(component.hint, cx)
+                                                                            .truncate(),
+                                                                    ),
+                                                            ),
+                                                    )
+                                                    .child(pill(status, tone, cx)),
+                                            )
+                                    }),
+                                ),
+                            ),
+                    ),
             )
     }
 
@@ -1459,30 +2423,63 @@ impl CalciteApp {
         };
         let hint = match tunnel {
             TunnelPhase::NeedsClaim => Some(
-                "Claim the Playit.gg agent first: run the Playit app once or run playitd.exe, then the secret is stored automatically.",
+                "Claim the Playit.gg agent at playit.gg/claim (or run Playit once) so %LOCALAPPDATA%\\playit_gg\\playit.toml is created.",
             ),
-            TunnelPhase::NotInstalled => Some("Run Set up… to download the Playit.gg daemon."),
+            TunnelPhase::NotInstalled => {
+                Some("Run Set up… to download playitd.exe into the bench.")
+            }
+            TunnelPhase::Stopped => {
+                Some("Agent secret is claimed. Start the tunnel so external players can connect.")
+            }
+            TunnelPhase::Running => {
+                Some("Tunnel daemon is forwarding external traffic to your Velocity proxy.")
+            }
             _ => None,
         };
         let error = self.state.tunnel_error.clone();
         panel(cx)
             .flex_1()
             .min_w_0()
+            .justify_between()
             .child(
-                h_flex()
-                    .items_center()
-                    .justify_between()
-                    .child(div().font_semibold().child("Playit.gg tunnel"))
-                    .child(pill(status, tone, cx)),
-            )
-            .child(muted("Players outside your network connect through this tunnel.", cx))
-            .when_some(hint, |column, hint| column.child(muted(hint, cx)))
-            .when_some(error, |column, message| {
-                column.child(div().text_sm().text_color(cx.theme().danger).child(message))
-            })
-            .child(
-                h_flex()
+                v_flex()
+                    .w_full()
+                    .min_w_0()
                     .gap_2()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(div().font_semibold().child("Playit.gg tunnel"))
+                            .child(pill(status, tone, cx)),
+                    )
+                    .child(
+                        muted("Public tunnel for players outside your local network.", cx)
+                            .whitespace_normal(),
+                    )
+                    .when_some(hint, |column, hint| {
+                        column.child(muted(hint, cx).whitespace_normal())
+                    })
+                    .when_some(error, |column, message| {
+                        column.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .whitespace_normal()
+                                .text_sm()
+                                .text_color(cx.theme().danger)
+                                .child(message),
+                        )
+                    }),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .flex_wrap()
+                    .gap_2()
+                    .pt_2()
                     .child(
                         Button::new("playit-guide-2")
                             .label("Setup guide…")
@@ -1515,30 +2512,56 @@ impl CalciteApp {
     }
 
     fn render_console(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let console: SharedString = self.state.console.clone().into();
         let running = self.state.phase.is_running();
         let note = self
             .state
             .action_error
             .clone()
             .or_else(|| self.state.action_note.clone());
-        let empty = self.state.console.is_empty();
-        let (lag_count, _) = backend::lag_summary(&self.state.console);
+        let raw_console = self.state.console.clone();
+        let empty = raw_console.is_empty();
+        let (lag_count, _) = backend::lag_summary(&raw_console);
+        let search = self.console_search_input.read(cx).value().trim().to_lowercase();
+        let filter = self.console_filter;
+
+        let filtered_lines: Vec<String> = raw_console
+            .lines()
+            .filter(|line| filter.matches(line))
+            .filter(|line| search.is_empty() || line.to_lowercase().contains(&search))
+            .map(str::to_string)
+            .collect();
+        let visible_text: String = filtered_lines.join("\n");
+        let wrap = self.console_wrap;
+        let auto_scroll = self.console_auto_scroll;
+        let history = self.command_history.clone();
 
         v_flex()
+            .size_full()
+            .min_h_0()
+            .min_w_0()
             .gap_3()
             .p_5()
-            .h_full()
-            .min_h_0()
             .child(page_header(
                 "Console",
-                "Live Calcite output and server commands",
+                "Live Calcite log stream and interactive server commands",
                 h_flex()
                     .gap_2()
+                    .flex_wrap()
                     .items_center()
                     .when(lag_count > 0, |row| {
-                        row.child(pill(format!("{lag_count} lag warnings"), cx.theme().warning, cx))
+                        row.child(pill(format!("{lag_count} lag"), cx.theme().warning, cx))
                     })
+                    .child(
+                        Button::new("console-copy")
+                            .label("Copy")
+                            .icon(IconName::Copy)
+                            .outline()
+                            .small()
+                            .disabled(visible_text.is_empty())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.copy_text("console output", visible_text.clone(), window, cx);
+                            })),
+                    )
                     .child(
                         Button::new("clear-log")
                             .label("Clear log")
@@ -1549,7 +2572,8 @@ impl CalciteApp {
                     .child({
                         let scroll = self.console_scroll.clone();
                         Button::new("scroll-bottom")
-                            .label("Scroll to bottom")
+                            .label("Bottom")
+                            .icon(IconName::ArrowDown)
                             .ghost()
                             .small()
                             .on_click(move |_, _, _| {
@@ -1558,139 +2582,380 @@ impl CalciteApp {
                     }),
                 cx,
             ))
-            .when_some(note, |column, note| {
-                column.child(muted(note, cx))
-            })
             .child(
-                div()
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .flex_wrap()
+                    .gap_2()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_48()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                Input::new(&self.console_search_input)
+                                    .small()
+                                    .w_64()
+                                    .cleanable(true),
+                            )
+                            .child(
+                                TabBar::new("console-filter-tabs")
+                                    .segmented()
+                                    .small()
+                                    .selected_index(filter.index())
+                                    .child(Tab::new().label("All").on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.console_filter = ConsoleFilter::All;
+                                            cx.notify();
+                                        },
+                                    )))
+                                    .child(Tab::new().label("Warn & Error").on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.console_filter = ConsoleFilter::WarnError;
+                                            cx.notify();
+                                        },
+                                    )))
+                                    .child(Tab::new().label("Chat & Joins").on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.console_filter = ConsoleFilter::Chat;
+                                            cx.notify();
+                                        },
+                                    ))),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .gap_3()
+                            .items_center()
+                            .child(
+                                Switch::new("console-wrap")
+                                    .small()
+                                    .label("Wrap")
+                                    .checked(wrap)
+                                    .on_change(cx.listener(|this, &checked, _, cx| {
+                                        this.console_wrap = checked;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Switch::new("console-autoscroll")
+                                    .small()
+                                    .label("Auto-scroll")
+                                    .checked(auto_scroll)
+                                    .on_change(cx.listener(|this, &checked, _, cx| {
+                                        this.console_auto_scroll = checked;
+                                        if checked {
+                                            this.console_scroll.scroll_to_bottom();
+                                        }
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+            .when_some(note, |column, note| column.child(muted(note, cx)))
+            .child(
+                v_flex()
                     .id("console")
                     .flex_1()
                     .min_h_0()
+                    .w_full()
+                    .min_w_0()
                     .track_scroll(&self.console_scroll)
                     .overflow_y_scroll()
+                    .when(!wrap, |area| area.overflow_x_scroll())
+                    .vertical_scrollbar(&self.console_scroll)
                     .p_3()
-                    .rounded_md()
+                    .rounded(cx.theme().radius)
                     .border_1()
                     .border_color(cx.theme().border)
                     .bg(cx.theme().muted)
                     .font_family(cx.theme().mono_font_family.clone())
                     .text_sm()
                     .when(empty, |area| {
+                        area.child(empty_state(
+                            IconName::SquareTerminal,
+                            "No console output yet",
+                            "Start the server to stream live Calcite logs.",
+                            Button::new("console-start")
+                                .label("Start server")
+                                .icon(IconName::Play)
+                                .primary()
+                                .small()
+                                .disabled(!self.state.layout.is_ready() || running)
+                                .on_click(cx.listener(Self::on_start)),
+                            cx,
+                        ))
+                    })
+                    .when(!empty && filtered_lines.is_empty(), |area| {
+                        area.child(muted("No lines match the current filter.", cx))
+                    })
+                    .when(!filtered_lines.is_empty(), |area| {
                         area.child(
                             v_flex()
-                                .gap_2()
-                                .items_center()
-                                .justify_center()
-                                .size_full()
-                                .child(IconName::SquareTerminal)
-                                .child(div().font_medium().child("No console output yet"))
-                                .child(muted("Start the server to stream live Calcite logs.", cx))
-                                .child(
-                                    Button::new("console-start")
-                                        .label("Start server")
-                                        .primary()
-                                        .small()
-                                        .disabled(!self.state.layout.is_ready() || running)
-                                        .on_click(cx.listener(Self::on_start)),
-                                ),
+                                .w_full()
+                                .min_w_0()
+                                .gap_0p5()
+                                .children(filtered_lines.into_iter().map(|line| {
+                                    let upper = line.to_ascii_uppercase();
+                                    let color = if upper.contains("ERROR")
+                                        || upper.contains("EXCEPTION")
+                                    {
+                                        cx.theme().danger
+                                    } else if upper.contains("WARN") || line.contains("Can't keep up!")
+                                    {
+                                        cx.theme().warning
+                                    } else if line.contains("joined the game")
+                                        || line.contains("Done (")
+                                    {
+                                        cx.theme().success
+                                    } else {
+                                        cx.theme().foreground
+                                    };
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .when(wrap, |d| d.whitespace_normal())
+                                        .when(!wrap, |d| d.whitespace_nowrap())
+                                        .text_color(color)
+                                        .child(line)
+                                })),
                         )
-                    })
-                    .when(!empty, |area| area.child(console)),
+                    }),
             )
+            .when(running, |col| {
+                col.child(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .flex_wrap()
+                        .gap_1p5()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("Quick:"),
+                        )
+                        .children(
+                            ["list", "save-all", "time set day", "weather clear", "whitelist reload"]
+                                .into_iter()
+                                .map(|cmd| {
+                                    Button::new(format!("qcmd-{cmd}"))
+                                        .label(cmd)
+                                        .ghost()
+                                        .xsmall()
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.run_quick_command(cmd, window, cx);
+                                        }))
+                                }),
+                        )
+                        .when(!history.is_empty(), |row| {
+                            row.child(
+                                div()
+                                    .pl_2()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("Recent:"),
+                            )
+                            .children(history.into_iter().take(4).enumerate().map(
+                                |(ix, cmd)| {
+                                    let cmd_fill = cmd.clone();
+                                    Button::new(("hist-cmd", ix))
+                                        .label(cmd)
+                                        .outline()
+                                        .xsmall()
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.command_input.update(cx, |state, cx| {
+                                                state.set_value(cmd_fill.clone(), window, cx);
+                                            });
+                                            cx.notify();
+                                        }))
+                                },
+                            ))
+                        }),
+                )
+            })
             .child(
                 h_flex()
+                    .w_full()
+                    .min_w_0()
                     .gap_2()
                     .items_center()
-                    .child(Input::new(&self.command_input).w_full().disabled(!running))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&self.command_input).w_full().disabled(!running)),
+                    )
                     .child(
                         Button::new("send-command")
                             .label("Send")
                             .primary()
                             .disabled(!running)
                             .on_click(cx.listener(Self::on_send_command)),
-                    )
-                    .when(!running, |row| row.child(muted("Start the server to send commands.", cx))),
+                    ),
             )
     }
 
     fn player_row(
         &self,
+        id_prefix: &'static str,
         name: String,
         uuid: Option<String>,
-        online: bool,
+        is_online: bool,
+        is_op: bool,
+        is_whitelisted: bool,
         actions: Vec<AnyElement>,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        let initial = name.chars().next().unwrap_or('?').to_string();
+        let initial = name
+            .chars()
+            .next()
+            .unwrap_or('?')
+            .to_ascii_uppercase()
+            .to_string();
+        let short_uuid = uuid.as_deref().map(|u| {
+            if u.len() > 8 {
+                format!("{}…", &u[..8])
+            } else {
+                u.to_string()
+            }
+        });
+
         h_flex()
+            .w_full()
+            .min_w_0()
             .gap_3()
             .items_center()
-            .justify_between()
             .px_3()
             .py_2()
-            .rounded_md()
+            .rounded(cx.theme().radius)
             .hover(|style| style.bg(cx.theme().muted))
             .child(
+                // Player column
                 h_flex()
-                    .gap_2()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_2p5()
                     .items_center()
                     .child(
                         div()
+                            .relative()
                             .flex()
+                            .flex_shrink_0()
                             .items_center()
                             .justify_center()
-                            .size_7()
+                            .size_8()
                             .rounded_full()
-                            .bg(if online {
+                            .bg(if is_online {
                                 cx.theme().success.opacity(0.18)
                             } else {
                                 cx.theme().muted
                             })
                             .text_sm()
                             .font_semibold()
-                            .child(initial),
+                            .child(initial)
+                            .child(
+                                div()
+                                    .absolute()
+                                    .bottom_0()
+                                    .right_0()
+                                    .size_2()
+                                    .rounded_full()
+                                    .border_1()
+                                    .border_color(cx.theme().background)
+                                    .bg(if is_online {
+                                        cx.theme().success
+                                    } else {
+                                        cx.theme().muted_foreground.opacity(0.5)
+                                    }),
+                            ),
                     )
                     .child(
                         v_flex()
+                            .flex_1()
+                            .min_w_0()
                             .gap_0p5()
                             .child(
                                 h_flex()
-                                    .gap_2()
+                                    .min_w_0()
+                                    .gap_1p5()
                                     .items_center()
-                                    .child(div().font_medium().child(name.clone()))
-                                    .when(online, |row| {
-                                        row.child(pill("Online", cx.theme().success, cx))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_sm()
+                                            .font_medium()
+                                            .child(name.clone()),
+                                    )
+                                    .when(is_op, |row| row.child(pill("OP", cx.theme().warning, cx)))
+                                    .when(is_whitelisted, |row| {
+                                        row.child(pill("WL", cx.theme().info, cx))
                                     }),
                             )
-                            .when_some(uuid.clone(), |column, uuid| {
-                                let short = if uuid.len() > 8 {
-                                    format!("{}…", &uuid[..8])
-                                } else {
-                                    uuid.clone()
-                                };
-                                let full = uuid.clone();
-                                column.child(
-                                    h_flex()
-                                        .gap_1()
-                                        .items_center()
-                                        .child(muted(short, cx))
-                                        .child(
-                                            Button::new(format!("copy-{uuid}"))
-                                                .ghost()
-                                                .xsmall()
-                                                .icon(IconName::Copy)
-                                                .tooltip("Copy UUID")
-                                                .on_click(move |_, _, cx| {
-                                                    cx.write_to_clipboard(
-                                                        ClipboardItem::new_string(full.clone()),
-                                                    );
-                                                }),
-                                        ),
-                                )
-                            }),
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(if is_online {
+                                        cx.theme().success
+                                    } else {
+                                        cx.theme().muted_foreground
+                                    })
+                                    .child(if is_online { "Online" } else { "Offline" }),
+                            ),
                     ),
             )
-            .child(h_flex().gap_2().children(actions))
+            .child(
+                // UUID column
+                h_flex()
+                    .w_32()
+                    .flex_shrink_0()
+                    .gap_1()
+                    .items_center()
+                    .when_some(short_uuid, |row, short| {
+                        let full = uuid.clone().unwrap_or_default();
+                        let copy_id = format!("copy-{id_prefix}-{name}-{full}");
+                        row.child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(short),
+                        )
+                        .child(
+                            Button::new(copy_id)
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Copy)
+                                .tooltip("Copy full UUID")
+                                .on_click(move |_, window, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(full.clone()));
+                                    window.push_notification(
+                                        Notification::success("Copied player UUID"),
+                                        cx,
+                                    );
+                                }),
+                        )
+                    })
+                    .when(uuid.is_none(), |row| row.child(muted("—", cx))),
+            )
+            .child(
+                // Actions column
+                h_flex()
+                    .flex_shrink_0()
+                    .gap_1p5()
+                    .items_center()
+                    .justify_end()
+                    .children(actions),
+            )
     }
 
     fn render_players(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1704,48 +2969,356 @@ impl CalciteApp {
         let known = self.state.players_known.clone();
         let ops = self.state.ops.clone();
         let whitelist = self.state.whitelist.clone();
+        let banned = self.state.banned.clone();
+
+        let search = self
+            .player_search_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_lowercase();
+        let matches_search = |name: &str| search.is_empty() || name.to_lowercase().contains(&search);
 
         let tab = self.players_tab;
-        let counts = [online_names.len(), ops.len(), whitelist.len(), known.len()];
-        let tabs: [(&str, PlayersTab); 4] = [
+        let counts = [
+            online_names.len(),
+            ops.len(),
+            whitelist.len(),
+            known.len(),
+            banned.len(),
+        ];
+        let tabs: [(&str, PlayersTab); 5] = [
             ("Online", PlayersTab::Online),
             ("Operators", PlayersTab::Operators),
             ("Whitelist", PlayersTab::Whitelist),
             ("Known", PlayersTab::Known),
+            ("Banned", PlayersTab::Banned),
         ];
 
+        let is_online = |name: &str| online_names.iter().any(|n| n == name);
+        let is_op = |name: &str| ops.iter().any(|p| p.name == name);
+        let is_wl = |name: &str| whitelist.iter().any(|p| p.name == name);
+        let find_uuid = |name: &str| {
+            known
+                .iter()
+                .chain(ops.iter())
+                .chain(whitelist.iter())
+                .chain(banned.iter())
+                .find(|p| p.name == name)
+                .map(|p| p.uuid.clone())
+        };
+
+        let table_header = h_flex()
+            .w_full()
+            .min_w_0()
+            .gap_3()
+            .px_3()
+            .py_1p5()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .text_xs()
+            .font_medium()
+            .text_color(cx.theme().muted_foreground)
+            .child(div().flex_1().min_w_0().child("PLAYER"))
+            .child(div().w_32().flex_shrink_0().child("UUID"))
+            .child(div().flex_shrink_0().child("ACTIONS"));
+
+        let body: AnyElement = match tab {
+            PlayersTab::Online => {
+                let filtered: Vec<String> = online_names
+                    .iter()
+                    .filter(|n| matches_search(n))
+                    .cloned()
+                    .collect();
+                if filtered.is_empty() {
+                    empty_state(
+                        IconName::CircleUser,
+                        if !running {
+                            "Server is stopped"
+                        } else if online_names.is_empty() {
+                            "No players online"
+                        } else {
+                            "No matching online players"
+                        },
+                        if !running {
+                            "Start the server to manage live players."
+                        } else if online_names.is_empty() {
+                            "Players appear here as soon as they join."
+                        } else {
+                            "Try clearing the filter."
+                        },
+                        if !running {
+                            Button::new("players-start")
+                                .label("Start server")
+                                .icon(IconName::Play)
+                                .primary()
+                                .small()
+                                .disabled(!self.state.layout.is_ready() || running)
+                                .on_click(cx.listener(Self::on_start))
+                                .into_any_element()
+                        } else {
+                            div().into_any_element()
+                        },
+                        cx,
+                    )
+                    .into_any_element()
+                } else {
+                    v_flex()
+                        .w_full()
+                        .min_w_0()
+                        .gap_1()
+                        .child(table_header)
+                        .children(filtered.into_iter().map(|name| {
+                            let uuid = find_uuid(&name);
+                            let op = is_op(&name);
+                            let wl = is_wl(&name);
+                            let actions = vec![
+                                self.player_cmd_btn("ol-op", if op { PlayerAction::Deop } else { PlayerAction::Op }, if op { "Deop" } else { "Op" }, &name, running, false, cx),
+                                self.player_cmd_btn("ol-wl", if wl { PlayerAction::WhitelistRemove } else { PlayerAction::WhitelistAdd }, if wl { "Unwhitelist" } else { "Whitelist" }, &name, running, false, cx),
+                                self.player_confirm_btn("ol-kick", PlayerAction::Kick, "Kick…", &name, running, cx),
+                                self.player_confirm_btn("ol-ban", PlayerAction::Ban, "Ban…", &name, running, cx),
+                            ];
+                            self.player_row("ol", name, uuid, true, op, wl, actions, cx)
+                        }))
+                        .into_any_element()
+                }
+            }
+            PlayersTab::Operators => {
+                let filtered: Vec<_> = ops
+                    .iter()
+                    .filter(|p| matches_search(&p.name))
+                    .cloned()
+                    .collect();
+                if filtered.is_empty() {
+                    empty_state(
+                        IconName::Star,
+                        if ops.is_empty() {
+                            "No operators"
+                        } else {
+                            "No matching operators"
+                        },
+                        "Enter a player name above and click Op to grant operator permissions.",
+                        div(),
+                        cx,
+                    )
+                    .into_any_element()
+                } else {
+                    v_flex()
+                        .w_full()
+                        .min_w_0()
+                        .gap_1()
+                        .child(table_header)
+                        .children(filtered.into_iter().map(|player| {
+                            let name = player.name;
+                            let online = is_online(&name);
+                            let wl = is_wl(&name);
+                            let mut actions = vec![
+                                self.player_cmd_btn("op-deop", PlayerAction::Deop, "Deop", &name, running, false, cx),
+                            ];
+                            if online {
+                                actions.push(self.player_confirm_btn("op-kick", PlayerAction::Kick, "Kick…", &name, running, cx));
+                            }
+                            actions.push(self.player_confirm_btn("op-ban", PlayerAction::Ban, "Ban…", &name, running, cx));
+                            self.player_row("op", name, Some(player.uuid), online, true, wl, actions, cx)
+                        }))
+                        .into_any_element()
+                }
+            }
+            PlayersTab::Whitelist => {
+                let filtered: Vec<_> = whitelist
+                    .iter()
+                    .filter(|p| matches_search(&p.name))
+                    .cloned()
+                    .collect();
+                if filtered.is_empty() {
+                    empty_state(
+                        IconName::User,
+                        if whitelist.is_empty() {
+                            "Whitelist is empty"
+                        } else {
+                            "No matching whitelisted players"
+                        },
+                        "Enter a player name above and click Whitelist to allow access.",
+                        div(),
+                        cx,
+                    )
+                    .into_any_element()
+                } else {
+                    v_flex()
+                        .w_full()
+                        .min_w_0()
+                        .gap_1()
+                        .child(table_header)
+                        .children(filtered.into_iter().map(|player| {
+                            let name = player.name;
+                            let online = is_online(&name);
+                            let op = is_op(&name);
+                            let actions = vec![
+                                self.player_cmd_btn("wl-op", if op { PlayerAction::Deop } else { PlayerAction::Op }, if op { "Deop" } else { "Op" }, &name, running, false, cx),
+                                self.player_cmd_btn("wl-rm", PlayerAction::WhitelistRemove, "Remove", &name, running, false, cx),
+                            ];
+                            self.player_row("wl", name, Some(player.uuid), online, op, true, actions, cx)
+                        }))
+                        .into_any_element()
+                }
+            }
+            PlayersTab::Known => {
+                let filtered: Vec<_> = known
+                    .iter()
+                    .filter(|p| matches_search(&p.name))
+                    .cloned()
+                    .collect();
+                if filtered.is_empty() {
+                    empty_state(
+                        IconName::User,
+                        if known.is_empty() {
+                            "No known players yet"
+                        } else {
+                            "No matching known players"
+                        },
+                        "Players are recorded in usercache.json after joining once.",
+                        div(),
+                        cx,
+                    )
+                    .into_any_element()
+                } else {
+                    v_flex()
+                        .w_full()
+                        .min_w_0()
+                        .gap_1()
+                        .child(table_header)
+                        .children(filtered.into_iter().map(|player| {
+                            let name = player.name;
+                            let online = is_online(&name);
+                            let op = is_op(&name);
+                            let wl = is_wl(&name);
+                            let actions = vec![
+                                self.player_cmd_btn("kn-wl", if wl { PlayerAction::WhitelistRemove } else { PlayerAction::WhitelistAdd }, if wl { "Unwhitelist" } else { "Whitelist" }, &name, running, false, cx),
+                                self.player_cmd_btn("kn-op", if op { PlayerAction::Deop } else { PlayerAction::Op }, if op { "Deop" } else { "Op" }, &name, running, false, cx),
+                                self.player_confirm_btn("kn-ban", PlayerAction::Ban, "Ban…", &name, running, cx),
+                            ];
+                            self.player_row("kn", name, Some(player.uuid), online, op, wl, actions, cx)
+                        }))
+                        .into_any_element()
+                }
+            }
+            PlayersTab::Banned => {
+                let filtered: Vec<_> = banned
+                    .iter()
+                    .filter(|p| matches_search(&p.name))
+                    .cloned()
+                    .collect();
+                if filtered.is_empty() {
+                    empty_state(
+                        IconName::Ban,
+                        if banned.is_empty() {
+                            "No banned players"
+                        } else {
+                            "No matching banned players"
+                        },
+                        "Banned players appear here and can be pardoned while the server runs.",
+                        div(),
+                        cx,
+                    )
+                    .into_any_element()
+                } else {
+                    v_flex()
+                        .w_full()
+                        .min_w_0()
+                        .gap_1()
+                        .child(table_header)
+                        .children(filtered.into_iter().map(|player| {
+                            let name = player.name;
+                            let actions = vec![
+                                self.player_cmd_btn("ban-pardon", PlayerAction::Pardon, "Pardon", &name, running, false, cx),
+                            ];
+                            self.player_row("ban", name, Some(player.uuid), false, false, false, actions, cx)
+                        }))
+                        .into_any_element()
+                }
+            }
+        };
+
         v_flex()
+            .size_full()
+            .min_h_0()
+            .min_w_0()
             .gap_4()
             .p_5()
             .child(page_header(
                 "Players",
-                "Manage who is on the server",
+                "Manage online players, operators, whitelist and bans",
                 h_flex()
                     .gap_2()
                     .items_center()
-                    .child(Input::new(&self.player_name_input).w_48().disabled(!running))
-                    .child(
-                        Button::new("whitelist-add")
-                            .label("Whitelist")
-                            .outline()
-                            .small()
-                            .disabled(!running)
-                            .on_click(cx.listener(|this, event, window, cx| {
-                                this.on_add_player(PlayerAction::WhitelistAdd, event, window, cx)
-                            })),
-                    )
-                    .child(
-                        Button::new("op-add")
-                            .label("Op")
-                            .outline()
-                            .small()
-                            .disabled(!running)
-                            .on_click(cx.listener(|this, event, window, cx| {
-                                this.on_add_player(PlayerAction::Op, event, window, cx)
-                            })),
-                    ),
+                    .child(pill(
+                        if running { "Commands live" } else { "Server stopped" },
+                        if running {
+                            cx.theme().success
+                        } else {
+                            cx.theme().muted_foreground
+                        },
+                        cx,
+                    )),
                 cx,
             ))
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .flex_wrap()
+                    .gap_2()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        Input::new(&self.player_search_input)
+                            .small()
+                            .w_56()
+                            .cleanable(true),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                Input::new(&self.player_name_input)
+                                    .small()
+                                    .w_48()
+                                    .disabled(!running),
+                            )
+                            .child(
+                                Button::new("whitelist-add")
+                                    .label("Whitelist")
+                                    .outline()
+                                    .small()
+                                    .disabled(!running)
+                                    .on_click(cx.listener(|this, event, window, cx| {
+                                        this.on_add_player(PlayerAction::WhitelistAdd, event, window, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("op-add")
+                                    .label("Op")
+                                    .outline()
+                                    .small()
+                                    .disabled(!running)
+                                    .on_click(cx.listener(|this, event, window, cx| {
+                                        this.on_add_player(PlayerAction::Op, event, window, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("pardon-add")
+                                    .label("Pardon")
+                                    .ghost()
+                                    .small()
+                                    .disabled(!running)
+                                    .on_click(cx.listener(|this, event, window, cx| {
+                                        this.on_add_player(PlayerAction::Pardon, event, window, cx)
+                                    })),
+                            ),
+                    ),
+            )
             .child(
                 TabBar::new("players-tabs")
                     .segmented()
@@ -1760,218 +3333,73 @@ impl CalciteApp {
                             }))
                     })),
             )
-            .child(match tab {
-                PlayersTab::Online => {
-                    if online_names.is_empty() {
-                        empty_state(
-                            IconName::CircleUser,
-                            if running {
-                                "No players online"
-                            } else {
-                                "Server is stopped"
-                            },
-                            if running {
-                                "Nobody has joined yet."
-                            } else {
-                                "Start the server to manage live players."
-                            },
-                            Button::new("players-start")
-                                .label("Start server")
-                                .primary()
-                                .small()
-                                .disabled(!self.state.layout.is_ready() || running)
-                                .on_click(cx.listener(Self::on_start)),
-                            cx,
-                        )
-                        .into_any_element()
-                    } else {
-                        v_flex()
-                            .gap_1()
-                            .children(online_names.into_iter().map(|name| {
-                                let uuid = known
-                                    .iter()
-                                    .find(|player| player.name == name)
-                                    .map(|player| player.uuid.clone());
-                                let is_op = ops.iter().any(|op| op.name == name);
-                                let mut actions: Vec<AnyElement> = Vec::new();
-                                actions.push(
-                                    Button::new(format!("kick-{name}"))
-                                        .label("Kick")
-                                        .outline()
-                                        .xsmall()
-                                        .disabled(!running)
-                                        .on_click(cx.listener({
-                                            let name = name.clone();
-                                            move |this, event, window, cx| {
-                                                this.on_confirm_player_action(
-                                                    PlayerAction::Kick,
-                                                    name.clone(),
-                                                    event,
-                                                    window,
-                                                    cx,
-                                                )
-                                            }
-                                        }))
-                                        .into_any_element(),
-                                );
-                                actions.push(
-                                    Button::new(format!("ban-{name}"))
-                                        .label("Ban")
-                                        .outline()
-                                        .xsmall()
-                                        .disabled(!running)
-                                        .on_click(cx.listener({
-                                            let name = name.clone();
-                                            move |this, event, window, cx| {
-                                                this.on_confirm_player_action(
-                                                    PlayerAction::Ban,
-                                                    name.clone(),
-                                                    event,
-                                                    window,
-                                                    cx,
-                                                )
-                                            }
-                                        }))
-                                        .into_any_element(),
-                                );
-                                actions.push(
-                                    Button::new(format!("op-{name}"))
-                                        .label(if is_op { "Deop" } else { "Op" })
-                                        .outline()
-                                        .xsmall()
-                                        .disabled(!running)
-                                        .on_click(cx.listener({
-                                            let name = name.clone();
-                                            move |this, _, _, cx| {
-                                                let action = if is_op {
-                                                    PlayerAction::Deop
-                                                } else {
-                                                    PlayerAction::Op
-                                                };
-                                                this.state.run_player_command(action, &name);
-                                                cx.notify();
-                                            }
-                                        }))
-                                        .into_any_element(),
-                                );
-                                self.player_row(name, uuid, true, actions, cx)
-                            }))
-                            .into_any_element()
-                    }
-                }
-                PlayersTab::Operators => {
-                    if ops.is_empty() {
-                        empty_state(
-                            IconName::Star,
-                            "No operators",
-                            "Use the name field above to op a player.",
-                            div().hidden(),
-                            cx,
-                        )
-                        .into_any_element()
-                    } else {
-                        v_flex()
-                            .gap_1()
-                            .children(ops.into_iter().map(|player| {
-                                let name = player.name.clone();
-                                let actions: Vec<AnyElement> = vec![
-                                    Button::new(format!("deop-{name}"))
-                                        .label("Deop")
-                                        .outline()
-                                        .xsmall()
-                                        .disabled(!running)
-                                        .on_click(cx.listener({
-                                            let name = name.clone();
-                                            move |this, _, _, cx| {
-                                                this.state.run_player_command(PlayerAction::Deop, &name);
-                                                cx.notify();
-                                            }
-                                        }))
-                                        .into_any_element(),
-                                ];
-                                self.player_row(name, Some(player.uuid), false, actions, cx)
-                            }))
-                            .into_any_element()
-                    }
-                }
-                PlayersTab::Whitelist => {
-                    if whitelist.is_empty() {
-                        empty_state(
-                            IconName::User,
-                            "No whitelisted players",
-                            "Use the name field above to add a player.",
-                            div().hidden(),
-                            cx,
-                        )
-                        .into_any_element()
-                    } else {
-                        v_flex()
-                            .gap_1()
-                            .children(whitelist.into_iter().map(|player| {
-                                let name = player.name.clone();
-                                let actions: Vec<AnyElement> = vec![
-                                    Button::new(format!("whitelist-remove-{name}"))
-                                        .label("Remove")
-                                        .outline()
-                                        .xsmall()
-                                        .disabled(!running)
-                                        .on_click(cx.listener({
-                                            let name = name.clone();
-                                            move |this, _, _, cx| {
-                                                this.state.run_player_command(
-                                                    PlayerAction::WhitelistRemove,
-                                                    &name,
-                                                );
-                                                cx.notify();
-                                            }
-                                        }))
-                                        .into_any_element(),
-                                ];
-                                self.player_row(name, Some(player.uuid), false, actions, cx)
-                            }))
-                            .into_any_element()
-                    }
-                }
-                PlayersTab::Known => {
-                    if known.is_empty() {
-                        empty_state(
-                            IconName::User,
-                            "No known players",
-                            "Players appear here after joining the server once.",
-                            div().hidden(),
-                            cx,
-                        )
-                        .into_any_element()
-                    } else {
-                        v_flex()
-                            .gap_1()
-                            .children(known.into_iter().map(|player| {
-                                let name = player.name.clone();
-                                let is_online = online_names.iter().any(|n| n == &name);
-                                let actions: Vec<AnyElement> = vec![
-                                    Button::new(format!("wl-{name}"))
-                                        .label("Whitelist")
-                                        .outline()
-                                        .xsmall()
-                                        .disabled(!running)
-                                        .on_click(cx.listener({
-                                            let name = name.clone();
-                                            move |this, _, _, cx| {
-                                                this.state.run_player_command(
-                                                    PlayerAction::WhitelistAdd,
-                                                    &name,
-                                                );
-                                                cx.notify();
-                                            }
-                                        }))
-                                        .into_any_element(),
-                                ];
-                                self.player_row(name, Some(player.uuid), is_online, actions, cx)
-                            }))
-                            .into_any_element()
-                    }
-                }
-            })
+            .child(
+                panel(cx)
+                    .flex_1()
+                    .min_h_0()
+                    .p_0()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .id("players-scroll")
+                            .size_full()
+                            .overflow_y_scrollbar()
+                            .p_2()
+                            .child(body),
+                    ),
+            )
+    }
+
+    fn player_cmd_btn(
+        &self,
+        id_prefix: &'static str,
+        action: PlayerAction,
+        label: &'static str,
+        name: &str,
+        running: bool,
+        danger: bool,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let name = name.to_string();
+        let btn = Button::new(format!("{id_prefix}-{name}"))
+            .label(label)
+            .xsmall()
+            .disabled(!running);
+        let btn = if danger { btn.danger() } else { btn.outline() };
+        btn.on_click(cx.listener(move |this, _, window, cx| {
+            this.state.run_player_command(action, &name);
+            if let Some(err) = &this.state.action_error {
+                window.push_notification(Notification::error(err.clone()), cx);
+            } else {
+                window.push_notification(
+                    Notification::info(format!("{} {name}", action_word(action))),
+                    cx,
+                );
+            }
+            cx.notify();
+        }))
+        .into_any_element()
+    }
+
+    fn player_confirm_btn(
+        &self,
+        id_prefix: &'static str,
+        action: PlayerAction,
+        label: &'static str,
+        name: &str,
+        running: bool,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let name = name.to_string();
+        Button::new(format!("{id_prefix}-{name}"))
+            .label(label)
+            .danger()
+            .xsmall()
+            .disabled(!running)
+            .on_click(cx.listener(move |this, event, window, cx| {
+                this.on_confirm_player_action(action, name.clone(), event, window, cx)
+            }))
+            .into_any_element()
     }
 
     fn render_world(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1986,286 +3414,798 @@ impl CalciteApp {
         let difficulty = prop_or_velocity(&self.state, "difficulty");
         let gamemode = prop_or_velocity(&self.state, "gamemode");
         let spawn_protection = prop_or_velocity(&self.state, "spawn-protection");
+        let world_folder = self.state.layout.calcite_dir().join(&world.level_name);
+        let backups_folder = backend::backups_dir(&self.state.layout);
+        let seed_value = world.seed.clone();
 
-        v_flex()
-            .gap_4()
-            .p_5()
-            .child(page_header(
-                "World",
-                "World details, storage and backups",
-                h_flex()
-                    .gap_2()
-                    .child(
-                        Button::new("backup-now")
-                            .label(if self.state.backup_busy {
-                                "Backing up…"
-                            } else {
-                                "Back up now"
-                            })
-                            .primary()
-                            .small()
-                            .disabled(self.state.backup_busy)
-                            .on_click(cx.listener(Self::on_backup)),
-                    ),
-                cx,
-            ))
-            .when(!world.exists, |column| {
-                column.child(empty_state(
-                    IconName::Globe,
-                    "No world folder yet",
-                    "Start the server once to generate the world.",
-                    Button::new("world-start")
-                        .label("Start server")
-                        .primary()
-                        .small()
-                        .disabled(!self.state.layout.is_ready() || running)
-                        .on_click(cx.listener(Self::on_start)),
-                    cx,
-                ))
-            })
-            .when(world.exists, |column| {
-                column
-                    .child(
+        div()
+            .id("world-scroll")
+            .size_full()
+            .overflow_y_scrollbar()
+            .child(
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_4()
+                    .p_5()
+                    .child(page_header(
+                        "World",
+                        "World inspection, quick controls and snapshot backups",
                         h_flex()
-                            .gap_4()
-                            .items_start()
+                            .gap_2()
+                            .flex_wrap()
                             .child(
-                                panel(cx)
-                                    .flex_1()
+                                Button::new("open-world-dir")
+                                    .label("World folder")
+                                    .icon(IconName::FolderOpen)
+                                    .outline()
+                                    .small()
+                                    .disabled(!world.exists)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.open_folder(world_folder.clone(), window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("open-backups-dir")
+                                    .label("Backups folder")
+                                    .icon(IconName::FolderOpen)
+                                    .outline()
+                                    .small()
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        let _ = std::fs::create_dir_all(&backups_folder);
+                                        this.open_folder(backups_folder.clone(), window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("backup-now")
+                                    .label(if self.state.backup_busy {
+                                        "Backing up…"
+                                    } else {
+                                        "Back up now"
+                                    })
+                                    .primary()
+                                    .small()
+                                    .disabled(self.state.backup_busy || !world.exists)
+                                    .on_click(cx.listener(Self::on_backup)),
+                            ),
+                        cx,
+                    ))
+                    .when(!world.exists, |column| {
+                        column.child(empty_state(
+                            IconName::Globe,
+                            "No world folder yet",
+                            "Start the server once to generate the world.",
+                            Button::new("world-start")
+                                .label("Start server")
+                                .icon(IconName::Play)
+                                .primary()
+                                .small()
+                                .disabled(!self.state.layout.is_ready() || running)
+                                .on_click(cx.listener(Self::on_start)),
+                            cx,
+                        ))
+                    })
+                    .when(world.exists, |column| {
+                        column
+                            .child(
+                                h_flex()
+                                    .w_full()
                                     .min_w_0()
-                                    .child(div().font_semibold().child("World details"))
-                                    .child(detail_row("Level name", world.level_name.clone(), cx))
-                                    .child(detail_row(
-                                        "Seed",
-                                        world.seed.clone().unwrap_or_else(|| "random".to_string()),
-                                        cx,
-                                    ))
-                                    .child(detail_row(
-                                        "Total size",
-                                        backend::format_bytes(world.total_bytes),
-                                        cx,
-                                    ))
-                                    .child(detail_row(
-                                        "Last modified",
-                                        world
-                                            .last_modified
-                                            .map(backend::format_relative_time)
-                                            .unwrap_or_else(|| "—".to_string()),
-                                        cx,
-                                    ))
-                                    .child(detail_row("Difficulty", difficulty, cx))
-                                    .child(detail_row("Gamemode", gamemode, cx))
-                                    .child(detail_row("Spawn protection", spawn_protection, cx))
+                                    .gap_4()
+                                    .items_stretch()
                                     .child(
-                                        h_flex()
-                                            .items_center()
+                                        panel(cx)
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(
+                                                h_flex()
+                                                    .w_full()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .child(div().font_semibold().child("World details"))
+                                                    .child(if world.session_locked {
+                                                        pill("Locked", cx.theme().warning, cx)
+                                                    } else {
+                                                        pill("Unlocked", cx.theme().success, cx)
+                                                    }),
+                                            )
+                                            .child(detail_row(
+                                                "Level name",
+                                                world.level_name.clone(),
+                                                cx,
+                                            ))
+                                            .child(
+                                                h_flex()
+                                                    .w_full()
+                                                    .min_w_0()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap_2()
+                                                    .py_0p5()
+                                                    .child(muted("Seed", cx))
+                                                    .child(
+                                                        h_flex()
+                                                            .min_w_0()
+                                                            .gap_1()
+                                                            .items_center()
+                                                            .child(
+                                                                div()
+                                                                    .min_w_0()
+                                                                    .truncate()
+                                                                    .text_sm()
+                                                                    .child(
+                                                                        seed_value
+                                                                            .clone()
+                                                                            .unwrap_or_else(|| {
+                                                                                "random".to_string()
+                                                                            }),
+                                                                    ),
+                                                            )
+                                                            .when_some(seed_value, |row, seed| {
+                                                                row.child(
+                                                                    Button::new("copy-world-seed")
+                                                                        .ghost()
+                                                                        .xsmall()
+                                                                        .icon(IconName::Copy)
+                                                                        .tooltip("Copy seed")
+                                                                        .on_click(cx.listener(
+                                                                            move |this, _, window, cx| {
+                                                                                this.copy_text(
+                                                                                    "world seed",
+                                                                                    seed.clone(),
+                                                                                    window,
+                                                                                    cx,
+                                                                                );
+                                                                            },
+                                                                        )),
+                                                                )
+                                                            }),
+                                                    ),
+                                            )
+                                            .child(detail_row(
+                                                "Total size",
+                                                backend::format_bytes(world.total_bytes),
+                                                cx,
+                                            ))
+                                            .child(detail_row(
+                                                "Last modified",
+                                                world
+                                                    .last_modified
+                                                    .map(backend::format_relative_time)
+                                                    .unwrap_or_else(|| "—".to_string()),
+                                                cx,
+                                            ))
+                                            .child(detail_row(
+                                                "Difficulty",
+                                                if difficulty.is_empty() {
+                                                    "normal".to_string()
+                                                } else {
+                                                    difficulty
+                                                },
+                                                cx,
+                                            ))
+                                            .child(detail_row(
+                                                "Gamemode",
+                                                if gamemode.is_empty() {
+                                                    "survival".to_string()
+                                                } else {
+                                                    gamemode
+                                                },
+                                                cx,
+                                            ))
+                                            .child(detail_row(
+                                                "Spawn protection",
+                                                if spawn_protection.is_empty() {
+                                                    "16".to_string()
+                                                } else {
+                                                    spawn_protection
+                                                },
+                                                cx,
+                                            )),
+                                    )
+                                    .child(
+                                        panel(cx)
+                                            .flex_1()
+                                            .min_w_0()
                                             .justify_between()
-                                            .child(div().text_sm().text_color(cx.theme().muted_foreground).child("Session"))
-                                            .child(if world.session_locked {
-                                                pill("Locked", cx.theme().warning, cx).into_any_element()
-                                            } else {
-                                                pill("Unlocked", cx.theme().success, cx).into_any_element()
+                                            .child(
+                                                v_flex()
+                                                    .w_full()
+                                                    .min_w_0()
+                                                    .gap_2()
+                                                    .child(
+                                                        div()
+                                                            .font_semibold()
+                                                            .child("Storage breakdown"),
+                                                    )
+                                                    .child(detail_row(
+                                                        "Region files",
+                                                        format!(
+                                                            "{} · {} .mca",
+                                                            backend::format_bytes(
+                                                                world.region_bytes
+                                                            ),
+                                                            world.region_file_count
+                                                        ),
+                                                        cx,
+                                                    ))
+                                                    .child(detail_row(
+                                                        "World data",
+                                                        backend::format_bytes(world.data_bytes),
+                                                        cx,
+                                                    ))
+                                                    .child(detail_row(
+                                                        "Player data",
+                                                        format!("{} .dat", world.playerdata_count),
+                                                        cx,
+                                                    ))
+                                                    .when(world.dimensions.is_empty(), |column| {
+                                                        column.child(muted(
+                                                            "No extra dimensions yet.",
+                                                            cx,
+                                                        ))
+                                                    })
+                                                    .children(world.dimensions.iter().map(
+                                                        |dimension| {
+                                                            detail_row(
+                                                                &dimension.name,
+                                                                backend::format_bytes(
+                                                                    dimension.bytes,
+                                                                ),
+                                                                cx,
+                                                            )
+                                                            .into_any_element()
+                                                        },
+                                                    )),
+                                            )
+                                            .when(running, |card| {
+                                                card.child(
+                                                    h_flex()
+                                                        .w_full()
+                                                        .flex_wrap()
+                                                        .gap_2()
+                                                        .pt_2()
+                                                        .child(
+                                                            Button::new("world-save-all")
+                                                                .label("Save-all")
+                                                                .outline()
+                                                                .xsmall()
+                                                                .on_click(cx.listener(
+                                                                    |this, _, window, cx| {
+                                                                        this.run_quick_command(
+                                                                            "save-all", window, cx,
+                                                                        );
+                                                                    },
+                                                                )),
+                                                        )
+                                                        .child(
+                                                            Button::new("world-day")
+                                                                .label("Set day")
+                                                                .outline()
+                                                                .xsmall()
+                                                                .on_click(cx.listener(
+                                                                    |this, _, window, cx| {
+                                                                        this.run_quick_command(
+                                                                            "time set day",
+                                                                            window,
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                )),
+                                                        )
+                                                        .child(
+                                                            Button::new("world-weather")
+                                                                .label("Clear weather")
+                                                                .outline()
+                                                                .xsmall()
+                                                                .on_click(cx.listener(
+                                                                    |this, _, window, cx| {
+                                                                        this.run_quick_command(
+                                                                            "weather clear",
+                                                                            window,
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                )),
+                                                        ),
+                                                )
                                             }),
                                     ),
                             )
                             .child(
                                 panel(cx)
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(div().font_semibold().child("Storage breakdown"))
-                                    .child(detail_row(
-                                        "Region files",
-                                        format!(
-                                            "{} · {} .mca",
-                                            backend::format_bytes(world.region_bytes),
-                                            world.region_file_count
-                                        ),
-                                        cx,
-                                    ))
-                                    .child(detail_row(
-                                        "World data",
-                                        backend::format_bytes(world.data_bytes),
-                                        cx,
-                                    ))
-                                    .child(detail_row(
-                                        "Player data",
-                                        format!("{} .dat", world.playerdata_count),
-                                        cx,
-                                    ))
-                                    .when(world.dimensions.is_empty(), |column| {
-                                        column.child(muted("No extra dimensions yet.", cx))
-                                    })
-                                    .children(world.dimensions.iter().map(|dimension| {
-                                        detail_row(
-                                            &dimension.name,
-                                            backend::format_bytes(dimension.bytes),
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .min_w_0()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .font_semibold()
+                                                    .child(format!("Backups ({})", entries.len())),
+                                            )
+                                            .child(muted(
+                                                if running {
+                                                    "Stop server before restoring"
+                                                } else {
+                                                    "Zip snapshots in backups/"
+                                                },
+                                                cx,
+                                            )),
+                                    )
+                                    .when_some(note, |column, note| column.child(muted(note, cx)))
+                                    .when(entries.is_empty(), |column| {
+                                        column.child(empty_state(
+                                            IconName::File,
+                                            "No backups yet",
+                                            "Create a snapshot before making major world or config changes.",
+                                            div(),
                                             cx,
-                                        )
-                                        .into_any_element()
-                                    })),
-                            ),
-                    )
-                    .child(
-                        panel(cx)
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .font_semibold()
-                                            .child(format!("Backups · {}", entries.len())),
-                                    )
-                                    .child(muted(
-                                        "Restore needs the server stopped",
-                                        cx,
-                                    )),
-                            )
-                            .when_some(note, |column, note| column.child(muted(note, cx)))
-                            .when(entries.is_empty(), |column| {
-                                column.child(muted(
-                                    "No backups yet — create your first snapshot before making major changes.",
-                                    cx,
-                                ))
-                            })
-                            .children(entries.into_iter().map(|entry| {
-                                let name = entry.name.clone();
-                                let restore_disabled = running || self.state.backup_busy;
-                                h_flex()
-                                    .gap_3()
-                                    .items_center()
-                                    .justify_between()
-                                    .px_3()
-                                    .py_2()
-                                    .rounded_md()
-                                    .hover(|style| style.bg(cx.theme().muted))
-                                    .child(
+                                        ))
+                                    })
+                                    .children(entries.into_iter().map(|entry| {
+                                        let name = entry.name.clone();
+                                        let restore_disabled = running || self.state.backup_busy;
                                         h_flex()
-                                            .gap_2()
+                                            .w_full()
+                                            .min_w_0()
+                                            .gap_3()
                                             .items_center()
-                                            .child(IconName::File)
+                                            .justify_between()
+                                            .px_3()
+                                            .py_2()
+                                            .rounded(cx.theme().radius)
+                                            .hover(|style| style.bg(cx.theme().muted))
                                             .child(
-                                                v_flex()
-                                                    .gap_0p5()
-                                                    .child(div().font_medium().child(name.clone()))
-                                                    .child(muted(
-                                                        format!(
-                                                            "{} · {}",
-                                                            backend::format_bytes(entry.bytes),
-                                                            entry
-                                                                .modified
-                                                                .map(backend::format_relative_time)
-                                                                .unwrap_or_else(|| "—".to_string()),
-                                                        ),
-                                                        cx,
-                                                    )),
-                                            ),
-                                    )
-                                    .child(
-                                        h_flex()
-                                            .gap_2()
-                                            .items_center()
-                                            .when(running, |row| {
-                                                row.child(muted("Stop server to restore", cx))
-                                            })
-                                            .child(
-                                                Button::new(format!("restore-{name}"))
-                                                    .label("Restore…")
-                                                    .outline()
-                                                    .xsmall()
-                                                    .disabled(restore_disabled)
-                                                    .on_click(cx.listener({
-                                                        let name = name.clone();
-                                                        move |this, event, window, cx| {
-                                                            this.on_restore_backup(
-                                                                name.clone(),
-                                                                event,
-                                                                window,
-                                                                cx,
+                                                h_flex()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .gap_2p5()
+                                                    .items_center()
+                                                    .child(Icon::new(IconName::File))
+                                                    .child(
+                                                        v_flex()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .gap_0p5()
+                                                            .child(
+                                                                div()
+                                                                    .min_w_0()
+                                                                    .truncate()
+                                                                    .text_sm()
+                                                                    .font_medium()
+                                                                    .child(name.clone()),
                                                             )
-                                                        }
-                                                    })),
-                                            ),
-                                    )
-                            })),
-                    )
-            })
+                                                            .child(
+                                                                muted(
+                                                                    format!(
+                                                                        "{} · {}",
+                                                                        backend::format_bytes(
+                                                                            entry.bytes
+                                                                        ),
+                                                                        entry
+                                                                            .modified
+                                                                            .map(backend::format_relative_time)
+                                                                            .unwrap_or_else(|| {
+                                                                                "—".to_string()
+                                                                            }),
+                                                                    ),
+                                                                    cx,
+                                                                )
+                                                                .truncate(),
+                                                            ),
+                                                    ),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .flex_shrink_0()
+                                                    .gap_1p5()
+                                                    .items_center()
+                                                    .child(
+                                                        Button::new(format!("restore-{name}"))
+                                                            .label("Restore…")
+                                                            .outline()
+                                                            .xsmall()
+                                                            .disabled(restore_disabled)
+                                                            .on_click(cx.listener({
+                                                                let name = name.clone();
+                                                                move |this, event, window, cx| {
+                                                                    this.on_restore_backup(
+                                                                        name.clone(),
+                                                                        event,
+                                                                        window,
+                                                                        cx,
+                                                                    )
+                                                                }
+                                                            })),
+                                                    )
+                                                    .child(
+                                                        Button::new(format!("delete-bk-{name}"))
+                                                            .icon(IconName::Delete)
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .disabled(self.state.backup_busy)
+                                                            .tooltip("Delete backup…")
+                                                            .on_click(cx.listener({
+                                                                let name = name.clone();
+                                                                move |this, event, window, cx| {
+                                                                    this.on_delete_backup(
+                                                                        name.clone(),
+                                                                        event,
+                                                                        window,
+                                                                        cx,
+                                                                    )
+                                                                }
+                                                            })),
+                                                    ),
+                                            )
+                                    })),
+                            )
+                    }),
+            )
     }
 
     fn render_config(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let dirty = self.config_dirty(cx);
-        let mut content = v_flex().gap_4().p_5().child(page_header(
-            "Config",
-            "Server and proxy settings",
-            h_flex()
-                .gap_2()
-                .items_center()
-                .when(dirty, |row| row.child(pill("Unsaved changes", cx.theme().warning, cx)))
-                .child(
-                    Button::new("reset-config")
-                        .label("Reset")
-                        .outline()
-                        .small()
-                        .on_click(cx.listener(|this, _, window, cx| this.on_reset_config(window, cx))),
-                )
-                .child(
-                    Button::new("save-config")
-                        .label("Save changes")
-                        .primary()
-                        .small()
-                        .on_click(cx.listener(Self::on_save_config)),
-                ),
-            cx,
-        ));
-        if let Some(note) = &self.saved_note {
-            content = content.child(muted(note.clone(), cx));
-        }
-        if self.state.phase.is_running() {
-            content = content.child(muted("Restart the server to apply saved changes.", cx));
-        }
+        let dirty_count = self.dirty_config_count(cx);
+        let search = self
+            .config_search_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_lowercase();
+        let active_filter = self.config_section;
+        let show_appearance = matches!(
+            active_filter,
+            ConfigSectionFilter::All | ConfigSectionFilter::Appearance
+        ) && (search.is_empty()
+            || "appearance theme dark light density zoom scale console wrap autoscroll"
+                .contains(&search));
+
         let lobby = prop_or_velocity(&self.state, "velocity-lobby");
         let server_port = prop_or_velocity(&self.state, "server-port");
-        if backend::lobby_port_mismatch(&lobby, &server_port) {
-            content = content.child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .px_4()
-                    .py_2()
-                    .rounded_md()
-                    .bg(cx.theme().warning.opacity(0.12))
-                    .child(IconName::CircleAlert)
-                    .child(muted(
-                        format!(
-                            "Velocity's lobby points at {lobby} but Calcite listens on {server_port}. Save to sync the lobby port or fix it under Velocity proxy.",
-                        ),
-                        cx,
-                    )),
+        let port_mismatch = backend::lobby_port_mismatch(&lobby, &server_port);
+        let calcite_dir = self.state.layout.calcite_dir();
+        let velocity_dir = self.state.layout.velocity_dir();
+
+        let mut scroll_body = v_flex().w_full().min_w_0().gap_4().pb_6();
+
+        if let Some(note) = &self.saved_note {
+            scroll_body = scroll_body.child(muted(note.clone(), cx).whitespace_normal());
+        }
+        if self.state.phase.is_running() {
+            scroll_body = scroll_body.child(
+                Alert::info(
+                    "config-restart-note",
+                    "Server is running — restart after saving to apply property changes.",
+                )
+                .small(),
+            );
+        }
+        if port_mismatch {
+            scroll_body = scroll_body.child(
+                Alert::warning(
+                    "config-port-mismatch",
+                    format!(
+                        "Velocity lobby targets {lobby} while Calcite server-port is {server_port}. Saving syncs them automatically."
+                    ),
+                )
+                .small(),
             );
         }
         if !self.state.layout.server_properties().is_file() {
-            content = content.child(muted(
-                "No server.properties yet — run Set up… or start the server once.",
-                cx,
-            ));
+            scroll_body = scroll_body.child(
+                Alert::warning(
+                    "config-missing-props",
+                    "No server.properties on disk yet — run Set up… or start the server once before editing.",
+                )
+                .small(),
+            );
         }
 
-        content.children(CONFIG_SECTIONS.iter().filter_map(|section| {
+        if show_appearance {
+            scroll_body = scroll_body.child(self.render_appearance_section(cx));
+        }
+
+        let target_section = active_filter.section_name();
+        let mut rendered_sections = 0usize;
+        for section in CONFIG_SECTIONS {
+            if let Some(target) = target_section {
+                if *section != target {
+                    continue;
+                }
+            } else if active_filter == ConfigSectionFilter::Appearance {
+                continue;
+            }
             let fields: Vec<(&ConfigField, usize)> = CONFIG_FIELDS
                 .iter()
                 .enumerate()
                 .filter(|(_, field)| field.section == *section)
+                .filter(|(_, field)| {
+                    search.is_empty()
+                        || field.label.to_lowercase().contains(&search)
+                        || field.key.to_lowercase().contains(&search)
+                        || field.help.to_lowercase().contains(&search)
+                })
                 .map(|(ix, field)| (field, ix))
                 .collect();
             if fields.is_empty() {
-                return None;
+                continue;
             }
-            let mut block = panel(cx).child(div().font_semibold().child(*section));
-            for (field, ix) in fields {
+            rendered_sections += 1;
+            let mut block = panel(cx).child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .child(div().font_semibold().child(*section))
+                    .child(muted(format!("{} settings", fields.len()), cx)),
+            );
+            for (row_ix, (field, ix)) in fields.into_iter().enumerate() {
+                if row_ix > 0 {
+                    block = block.child(Separator::horizontal().color(cx.theme().border));
+                }
                 block = block.child(self.render_config_field(field, ix, cx));
             }
-            Some(block)
-        }))
+            scroll_body = scroll_body.child(block);
+        }
+
+        if rendered_sections == 0 && !show_appearance {
+            scroll_body = scroll_body.child(empty_state(
+                IconName::Search,
+                "No matching settings",
+                "Try a different keyword or switch back to All sections.",
+                Button::new("cfg-clear-search")
+                    .label("Clear search")
+                    .outline()
+                    .small()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.config_search_input.update(cx, |s, cx| {
+                            s.set_value("", window, cx);
+                        });
+                        this.config_section = ConfigSectionFilter::All;
+                        cx.notify();
+                    })),
+                cx,
+            ));
+        }
+
+        v_flex()
+            .size_full()
+            .min_h_0()
+            .min_w_0()
+            .gap_3()
+            .p_5()
+            .child(page_header(
+                "Config & Preferences",
+                "Server properties, proxy routing, forwarding and UI preferences",
+                h_flex()
+                    .gap_2()
+                    .flex_wrap()
+                    .items_center()
+                    .when(dirty_count > 0, |row| {
+                        row.child(pill(
+                            format!("{dirty_count} unsaved"),
+                            cx.theme().warning,
+                            cx,
+                        ))
+                    })
+                    .child(
+                        Button::new("open-calcite-dir")
+                            .label("Calcite dir")
+                            .icon(IconName::FolderOpen)
+                            .ghost()
+                            .small()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_folder(calcite_dir.clone(), window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("open-velocity-dir")
+                            .label("Velocity dir")
+                            .icon(IconName::FolderOpen)
+                            .ghost()
+                            .small()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_folder(velocity_dir.clone(), window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("reset-config")
+                            .label("Reset")
+                            .outline()
+                            .small()
+                            .disabled(dirty_count == 0)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.on_reset_config(window, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("save-config")
+                            .label("Save changes")
+                            .primary()
+                            .small()
+                            .on_click(cx.listener(Self::on_save_config)),
+                    ),
+                cx,
+            ))
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .flex_wrap()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        Input::new(&self.config_search_input)
+                            .small()
+                            .w_56()
+                            .cleanable(true),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .flex_wrap()
+                            .gap_1()
+                            .children(CONFIG_FILTERS.iter().map(|&filter| {
+                                Button::new(format!("cfg-tab-{}", filter.label()))
+                                    .label(filter.label())
+                                    .xsmall()
+                                    .ghost()
+                                    .selected(active_filter == filter)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.config_section = filter;
+                                        cx.notify();
+                                    }))
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .id("config-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .min_w_0()
+                    .overflow_y_scrollbar()
+                    .pr_2()
+                    .child(scroll_body),
+            )
+    }
+
+    fn render_appearance_section(&self, cx: &Context<Self>) -> impl IntoElement {
+        panel(cx)
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .child(div().font_semibold().child("App appearance & console defaults"))
+                    .child(muted("Applies immediately", cx)),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_4()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(div().text_sm().font_medium().child("Theme mode"))
+                            .child(muted("Switch between dark and light color palettes", cx)),
+                    )
+                    .child(
+                        TabBar::new("ui-theme-tabs")
+                            .segmented()
+                            .small()
+                            .selected_index(if self.dark_mode { 0 } else { 1 })
+                            .child(Tab::new().label("Dark").on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    this.set_dark_mode(true, cx);
+                                },
+                            )))
+                            .child(Tab::new().label("Light").on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    this.set_dark_mode(false, cx);
+                                },
+                            ))),
+                    ),
+            )
+            .child(Separator::horizontal().color(cx.theme().border))
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_4()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(div().text_sm().font_medium().child("UI scale"))
+                            .child(muted("Adjust base rem font size across all screens", cx)),
+                    )
+                    .child(
+                        TabBar::new("ui-density-tabs")
+                            .segmented()
+                            .small()
+                            .selected_index(self.ui_density.index())
+                            .child(Tab::new().label("Compact").on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    this.set_ui_density(UiDensity::Compact, cx);
+                                },
+                            )))
+                            .child(Tab::new().label("Default").on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    this.set_ui_density(UiDensity::Standard, cx);
+                                },
+                            )))
+                            .child(Tab::new().label("Large").on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    this.set_ui_density(UiDensity::Comfortable, cx);
+                                },
+                            ))),
+                    ),
+            )
+            .child(Separator::horizontal().color(cx.theme().border))
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_4()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(div().text_sm().font_medium().child("Auto-scroll console"))
+                            .child(muted("Keep console pinned to newest output", cx)),
+                    )
+                    .child(
+                        Switch::new("pref-autoscroll")
+                            .checked(self.console_auto_scroll)
+                            .on_change(cx.listener(|this, &checked, _, cx| {
+                                this.console_auto_scroll = checked;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(Separator::horizontal().color(cx.theme().border))
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_4()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(div().text_sm().font_medium().child("Wrap log lines"))
+                            .child(muted("Wrap long lines in Console and Logs viewer", cx)),
+                    )
+                    .child(
+                        Switch::new("pref-wrap")
+                            .checked(self.console_wrap && self.log_wrap)
+                            .on_change(cx.listener(|this, &checked, _, cx| {
+                                this.console_wrap = checked;
+                                this.log_wrap = checked;
+                                cx.notify();
+                            })),
+                    ),
+            )
     }
 
     fn render_config_field(
@@ -2275,13 +4215,34 @@ impl CalciteApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let label_col = v_flex()
+            .flex_1()
+            .min_w_0()
             .gap_0p5()
-            .w_56()
-            .flex_none()
-            .child(div().text_sm().font_medium().child(field.label))
-            .child(muted(field.help, cx));
+            .child(
+                h_flex()
+                    .min_w_0()
+                    .gap_2()
+                    .items_center()
+                    .child(div().text_sm().font_medium().child(field.label))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(field.key),
+                    ),
+            )
+            .child(muted(field.help, cx).whitespace_normal());
+
         let control: AnyElement = match &self.config_controls[ix] {
-            ConfigControl::Text(input) => Input::new(input).w_full().into_any_element(),
+            ConfigControl::Text(input) => div()
+                .w_72()
+                .max_w_full()
+                .flex_shrink_0()
+                .child(Input::new(input).small().w_full())
+                .into_any_element(),
             ConfigControl::Bool(value) => {
                 let value = *value;
                 Switch::new(format!("cfg-{}", field.key))
@@ -2298,11 +4259,13 @@ impl CalciteApp {
                 let selected = *selected;
                 let options: Vec<&'static str> = field.options.to_vec();
                 h_flex()
+                    .flex_wrap()
+                    .justify_end()
                     .gap_1()
                     .children(options.into_iter().enumerate().map(|(opt_ix, option)| {
                         Button::new(format!("cfg-{}-{opt_ix}", field.key))
-                            .label(option)
-                            .small()
+                            .label(choice_display_label(option))
+                            .xsmall()
                             .outline()
                             .selected(selected == opt_ix)
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -2317,32 +4280,88 @@ impl CalciteApp {
                     .into_any_element()
             }
         };
+
         h_flex()
+            .w_full()
+            .min_w_0()
             .gap_4()
-            .items_start()
+            .pt_1()
+            .items_center()
             .justify_between()
             .child(label_col)
-            .child(div().flex_1().min_w_0().child(control))
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .max_w_1_2()
+                    .justify_end()
+                    .child(control),
+            )
     }
 
     fn render_logs(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let files = backend::list_log_files(&self.state.layout);
         let selected = self.state.selected_log.clone();
-        let log_text: SharedString = self.state.log_text.clone().into();
-        let is_calcite_log = selected.as_ref() == Some(&self.state.layout.calcite_log());
+        let raw_text = self.state.log_text.clone();
+        let search = self
+            .log_search_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_lowercase();
+        let wrap = self.log_wrap;
+        let logs_folder = self.state.layout.logs_dir();
+
+        let can_clear = selected.as_ref().is_some_and(|path| {
+            *path == self.state.layout.calcite_log()
+                || (*path == self.state.layout.latest_log() && !self.state.phase.is_running())
+        });
+
+        let filtered_lines: Vec<String> = raw_text
+            .lines()
+            .filter(|line| search.is_empty() || line.to_lowercase().contains(&search))
+            .map(str::to_string)
+            .collect();
+        let visible_text = filtered_lines.join("\n");
+
         v_flex()
+            .size_full()
+            .min_h_0()
+            .min_w_0()
             .gap_4()
             .p_5()
-            .h_full()
-            .min_h_0()
             .child(page_header(
                 "Logs",
-                "Captured logs from Calcite, Velocity and the tunnel",
+                "Inspect captured Calcite, Velocity and Playit.gg log files",
                 h_flex()
                     .gap_2()
+                    .flex_wrap()
+                    .items_center()
+                    .child(
+                        Button::new("logs-open-dir")
+                            .label("Logs folder")
+                            .icon(IconName::FolderOpen)
+                            .ghost()
+                            .small()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let _ = std::fs::create_dir_all(&logs_folder);
+                                this.open_folder(logs_folder.clone(), window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("logs-copy")
+                            .label("Copy")
+                            .icon(IconName::Copy)
+                            .outline()
+                            .small()
+                            .disabled(visible_text.is_empty())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.copy_text("log contents", visible_text.clone(), window, cx);
+                            })),
+                    )
                     .child(
                         Button::new("logs-refresh")
                             .label("Refresh")
+                            .icon(IconName::RefreshCw)
                             .outline()
                             .small()
                             .on_click(cx.listener(Self::on_refresh_logs)),
@@ -2352,44 +4371,143 @@ impl CalciteApp {
                             .label("Clear log")
                             .outline()
                             .small()
-                            .disabled(!is_calcite_log)
+                            .disabled(!can_clear)
                             .on_click(cx.listener(Self::on_clear_console)),
                     ),
                 cx,
             ))
             .child(
                 h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_3()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        Input::new(&self.log_search_input)
+                            .small()
+                            .w_64()
+                            .cleanable(true),
+                    )
+                    .child(
+                        Switch::new("log-wrap")
+                            .small()
+                            .label("Wrap lines")
+                            .checked(wrap)
+                            .on_change(cx.listener(|this, &checked, _, cx| {
+                                this.log_wrap = checked;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
                     .gap_4()
-                    .items_start()
+                    .items_stretch()
                     .flex_1()
                     .min_h_0()
                     .child(
-                        v_flex()
+                        panel(cx)
                             .w_64()
                             .flex_none()
-                            .gap_1()
-                            .when(files.is_empty(), |column| {
-                                column.child(muted("No log files yet — start the server once.", cx))
-                            })
-                            .children(files.into_iter().map(|path| {
-                                let name = path
-                                    .file_name()
-                                    .and_then(|n| n.to_str())
-                                    .unwrap_or("log")
-                                    .to_string();
-                                let active = selected.as_ref() == Some(&path);
-                                Button::new(format!("log-{name}"))
-                                    .ghost()
-                                    .selected(active)
-                                    .icon(IconName::FileText)
-                                    .label(name)
-                                    .w_full()
-                                    .justify_start()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.state.select_log(path.clone());
-                                        cx.notify();
-                                    }))
-                            })),
+                            .h_full()
+                            .min_h_0()
+                            .p_2()
+                            .child(
+                                div()
+                                    .id("logs-file-list")
+                                    .size_full()
+                                    .overflow_y_scrollbar()
+                                    .child(
+                                        v_flex()
+                                            .w_full()
+                                            .min_w_0()
+                                            .gap_1()
+                                            .when(files.is_empty(), |column| {
+                                                column.child(
+                                                    muted(
+                                                        "No log files yet — start the server once.",
+                                                        cx,
+                                                    )
+                                                    .whitespace_normal()
+                                                    .p_2(),
+                                                )
+                                            })
+                                            .children(files.into_iter().enumerate().map(
+                                                |(ix, path)| {
+                                                    let name = path
+                                                        .file_name()
+                                                        .and_then(|n| n.to_str())
+                                                        .unwrap_or("log")
+                                                        .to_string();
+                                                    let size_label = std::fs::metadata(&path)
+                                                        .ok()
+                                                        .map(|m| backend::format_bytes(m.len()))
+                                                        .unwrap_or_default();
+                                                    let active = selected.as_ref() == Some(&path);
+                                                    div()
+                                                        .id(("log-row", ix))
+                                                        .w_full()
+                                                        .min_w_0()
+                                                        .px_2p5()
+                                                        .py_2()
+                                                        .rounded(cx.theme().radius)
+                                                        .cursor_default()
+                                                        .when(active, |d| {
+                                                            d.bg(cx.theme().sidebar_accent)
+                                                                .text_color(
+                                                                    cx.theme()
+                                                                        .sidebar_accent_foreground,
+                                                                )
+                                                        })
+                                                        .when(!active, |d| {
+                                                            d.hover(|s| s.bg(cx.theme().muted))
+                                                        })
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.state.select_log(path.clone());
+                                                                cx.notify();
+                                                            },
+                                                        ))
+                                                        .child(
+                                                            h_flex()
+                                                                .w_full()
+                                                                .min_w_0()
+                                                                .gap_2()
+                                                                .items_center()
+                                                                .child(Icon::new(IconName::FileText))
+                                                                .child(
+                                                                    v_flex()
+                                                                        .flex_1()
+                                                                        .min_w_0()
+                                                                        .gap_0p5()
+                                                                        .child(
+                                                                            div()
+                                                                                .min_w_0()
+                                                                                .truncate()
+                                                                                .text_sm()
+                                                                                .font_medium()
+                                                                                .child(name),
+                                                                        )
+                                                                        .when(
+                                                                            !size_label.is_empty(),
+                                                                            |col| {
+                                                                                col.child(
+                                                                                    div()
+                                                                                        .text_xs()
+                                                                                        .text_color(cx.theme().muted_foreground)
+                                                                                        .child(size_label),
+                                                                                )
+                                                                            },
+                                                                        ),
+                                                                ),
+                                                        )
+                                                },
+                                            )),
+                                    ),
+                            ),
                     )
                     .child(
                         div()
@@ -2398,18 +4516,49 @@ impl CalciteApp {
                             .min_w_0()
                             .h_full()
                             .min_h_0()
-                            .overflow_y_scrollbar()
+                            .map(|area| {
+                                if wrap {
+                                    area.overflow_y_scrollbar()
+                                } else {
+                                    area.overflow_scrollbar()
+                                }
+                            })
                             .p_3()
-                            .rounded_md()
+                            .rounded(cx.theme().radius)
                             .border_1()
                             .border_color(cx.theme().border)
                             .bg(cx.theme().muted)
                             .font_family(cx.theme().mono_font_family.clone())
                             .text_sm()
                             .when(self.state.selected_log.is_none(), |area| {
-                                area.child(muted("Select a log file on the left.", cx))
+                                area.child(empty_state(
+                                    IconName::FileText,
+                                    "No log selected",
+                                    "Choose a log file on the left to inspect its tail.",
+                                    div(),
+                                    cx,
+                                ))
                             })
-                            .when(self.state.selected_log.is_some(), |area| area.child(log_text)),
+                            .when(
+                                self.state.selected_log.is_some() && filtered_lines.is_empty(),
+                                |area| area.child(muted("Log is empty or no lines match.", cx)),
+                            )
+                            .when(!filtered_lines.is_empty(), |area| {
+                                area.child(
+                                    v_flex()
+                                        .w_full()
+                                        .min_w_0()
+                                        .gap_0p5()
+                                        .children(filtered_lines.into_iter().map(|line| {
+                                            div()
+                                                .w_full()
+                                                .min_w_0()
+                                                .when(wrap, |d| d.whitespace_normal())
+                                                .when(!wrap, |d| d.whitespace_nowrap())
+                                                .child(line)
+                                        })),
+                                )
+                            }),
                     ),
             )
     }
@@ -2417,11 +4566,28 @@ impl CalciteApp {
 
 fn detail_row(label: &str, value: String, cx: &Context<CalciteApp>) -> impl IntoElement {
     h_flex()
+        .w_full()
+        .min_w_0()
+        .gap_3()
         .items_center()
         .justify_between()
-        .py_1()
-        .child(div().text_sm().text_color(cx.theme().muted_foreground).child(label.to_string()))
-        .child(div().text_sm().child(value))
+        .py_0p5()
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child(label.to_string()),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_right()
+                .text_sm()
+                .child(value),
+        )
 }
 
 fn phase_color(phase: Phase, cx: &Context<CalciteApp>) -> Hsla {

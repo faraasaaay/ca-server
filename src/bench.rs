@@ -149,6 +149,7 @@ pub struct BenchState {
     pub players_online: Vec<OnlinePlayer>,
     pub players_known: Vec<CachedPlayer>,
     pub server_properties: Option<Properties>,
+    pub calcite_properties: Option<Properties>,
     pub velocity: Option<VelocityConfig>,
     pub tunnel_phase: TunnelPhase,
     pub tunnel_error: Option<String>,
@@ -159,6 +160,7 @@ pub struct BenchState {
     pub world_modified: Option<std::time::SystemTime>,
     pub ops: Vec<CachedPlayer>,
     pub whitelist: Vec<CachedPlayer>,
+    pub banned: Vec<CachedPlayer>,
     /// World backup archive names, newest first.
     pub backups: Vec<String>,
     /// Log file selected on the Logs page (path + its tail).
@@ -213,6 +215,7 @@ impl BenchState {
             players_online: Vec::new(),
             players_known: Vec::new(),
             server_properties: None,
+            calcite_properties: None,
             velocity: None,
             tunnel_phase: TunnelPhase::NotInstalled,
             tunnel_error: None,
@@ -221,6 +224,7 @@ impl BenchState {
             world_modified: None,
             ops: Vec::new(),
             whitelist: Vec::new(),
+            banned: Vec::new(),
             backups: Vec::new(),
             selected_log: None,
             log_text: Arc::<str>::from(""),
@@ -274,6 +278,12 @@ impl BenchState {
             .exists()
             .then(|| Properties::load(&self.layout.server_properties()).ok())
             .flatten();
+        self.calcite_properties = self
+            .layout
+            .calcite_properties()
+            .exists()
+            .then(|| Properties::load(&self.layout.calcite_properties()).ok())
+            .flatten();
         self.velocity = self
             .layout
             .velocity_toml()
@@ -297,6 +307,7 @@ impl BenchState {
             .unwrap_or_default();
         self.ops = backend::ops(&self.layout);
         self.whitelist = backend::whitelist(&self.layout);
+        self.banned = backend::banned_players(&self.layout);
         self.backups = backend::list_backups(&self.layout)
             .iter()
             .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_string))
@@ -362,6 +373,23 @@ impl BenchState {
         self.send_command(&format!("{} {}", action.command(), player.trim()));
     }
 
+    /// Delete a backup archive from disk and refresh the backup list.
+    pub fn delete_backup(&mut self, name: &str) -> Result<String, String> {
+        match backend::delete_backup(&self.layout, name) {
+            Ok(note) => {
+                self.action_error = None;
+                self.action_note = Some(note.clone());
+                self.refresh_backups();
+                Ok(note)
+            }
+            Err(message) => {
+                self.action_note = None;
+                self.action_error = Some(message.clone());
+                Err(message)
+            }
+        }
+    }
+
     /// Restore a backup in a worker so the UI stays responsive.
     pub fn restore_backup(&mut self, name: String) {
         if self.backup_busy {
@@ -408,10 +436,11 @@ impl BenchState {
                 self.players_online = backend::parse_online_players(&self.console);
                 self.last_players_parse = self.console.len();
             }
-            // Player-management commands rewrite ops.json / whitelist.json;
+            // Player-management commands rewrite ops.json / whitelist.json / banned-players.json;
             // the files are tiny, so refresh them whenever the log changes.
             self.ops = backend::ops(&self.layout);
             self.whitelist = backend::whitelist(&self.layout);
+            self.banned = backend::banned_players(&self.layout);
             self.players_known = std::fs::read_to_string(self.layout.usercache())
                 .map(|text| backend::parse_usercache(&text))
                 .unwrap_or_default();
@@ -793,9 +822,10 @@ impl BenchState {
         });
     }
 
-    /// Write a set of `server.properties` keys and the Velocity bind address.
+    /// Write `server.properties`, `calcite.properties`, and `velocity.toml` keys.
     pub fn save_server_properties(&mut self, updates: &[(String, String)]) -> Result<(), String> {
         let is_velocity = |key: &str| key.starts_with("velocity-");
+        let is_calcite = |key: &str| key.starts_with("calcite-");
         // Remember the old Calcite port to keep Velocity's lobby in sync when
         // the server port changes.
         let old_port = self
@@ -808,12 +838,32 @@ impl BenchState {
             let mut props =
                 Properties::load(&self.layout.server_properties()).map_err(|e| e.to_string())?;
             for (key, value) in updates {
-                if !is_velocity(key) {
+                if !is_velocity(key) && !is_calcite(key) {
                     props.set(key, value.clone());
                 }
             }
             props
                 .save(&self.layout.server_properties())
+                .map_err(|e| e.to_string())?;
+        }
+
+        let calcite_updates: Vec<(&str, &str)> = updates
+            .iter()
+            .filter_map(|(k, v)| k.strip_prefix("calcite-").map(|stripped| (stripped, v.as_str())))
+            .collect();
+        if !calcite_updates.is_empty()
+            && (self.layout.calcite_properties().is_file() || self.layout.calcite_dir().is_dir())
+        {
+            let mut props = if self.layout.calcite_properties().is_file() {
+                Properties::load(&self.layout.calcite_properties()).map_err(|e| e.to_string())?
+            } else {
+                Properties::default()
+            };
+            for (key, value) in calcite_updates {
+                props.set(key, value);
+            }
+            props
+                .save(&self.layout.calcite_properties())
                 .map_err(|e| e.to_string())?;
         }
 
