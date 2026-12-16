@@ -4,3 +4,4 @@
 pub mod backend;
 pub mod bench;
 pub mod metrics;
+pub mod playit_ipc;

@@ -14,7 +14,14 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
+
+use crate::playit_ipc::{
+    ClientRequest, PlayitSnapshot, encode_request, parse_claim_exchange_response,
+    parse_claim_setup_response, parse_server_envelope,
+};
 
 // ---------------------------------------------------------------------------
 // Process helpers
@@ -513,6 +520,84 @@ pub fn fetch_text(url: &str, max_bytes: usize) -> Result<String, String> {
         text
     };
     Ok(text)
+}
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// POST a JSON payload via system `curl` and return the UTF-8 response body.
+pub fn post_json(url: &str, body: &str) -> Result<String, String> {
+    let curl = find_on_path("curl.exe")
+        .or_else(|| find_on_path("curl"))
+        .ok_or_else(|| "System curl is required for Playit claim requests.".to_string())?;
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let payload_path =
+        std::env::temp_dir().join(format!("calcite-post-{}-{seq}.json", std::process::id()));
+    fs::write(&payload_path, body.as_bytes()).map_err(|e| e.to_string())?;
+
+    let mut command = Command::new(curl);
+    command
+        .arg("-sS")
+        .arg("--max-time")
+        .arg("15")
+        .arg("-X")
+        .arg("POST")
+        .arg("-H")
+        .arg("Content-Type: application/json")
+        .arg("--data-binary")
+        .arg(format!("@{}", payload_path.display()))
+        .arg(url);
+    hide_console(&mut command);
+
+    let output = command.output();
+    let _ = fs::remove_file(&payload_path);
+    let output = output.map_err(|e| format!("Couldn't run curl: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            format!("HTTP POST failed ({}) for {url}", output.status)
+        } else {
+            stderr
+        });
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Generate a 10-character lowercase hex claim code for `https://playit.gg/claim/<code>`.
+pub fn generate_claim_code() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x9e37_79b9_7f4a_7c15);
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut x = nanos ^ ((std::process::id() as u64) << 32) ^ seq.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^= x >> 31;
+    format!("{:010x}", x & 0xff_ffff_ffff)
+}
+
+/// Browser URL for claiming a Playit.gg agent using `code`.
+pub fn playit_claim_url(code: &str) -> String {
+    format!("https://playit.gg/claim/{code}")
+}
+
+/// Poll Playit's `/claim/setup` endpoint and return the current claim stage string.
+pub fn poll_playit_claim_setup(code: &str) -> Result<String, String> {
+    let body = format!(
+        r#"{{"code":"{}","agent_type":"assignable","version":"calcite-playit 1.0.0"}}"#,
+        crate::playit_ipc::json_escape(code)
+    );
+    let resp = post_json("https://api.playit.gg/claim/setup", &body)?;
+    parse_claim_setup_response(&resp)
+}
+
+/// Exchange an accepted claim code for the agent secret key (`Ok(None)` while waiting).
+pub fn exchange_playit_claim(code: &str) -> Result<Option<String>, String> {
+    let body = format!(r#"{{"code":"{}"}}"#, crate::playit_ipc::json_escape(code));
+    let resp = post_json("https://api.playit.gg/claim/exchange", &body)?;
+    parse_claim_exchange_response(&resp)
 }
 
 fn checksum(text: &str) -> u64 {
@@ -1554,14 +1639,19 @@ impl Drop for RunningBench {
     }
 }
 
-/// A running Playit.gg tunnel daemon.
+static PLAYIT_PIPE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// A running Playit.gg tunnel daemon connected over `playit-ipc` v3.
 pub struct RunningPlayit {
     child: Child,
+    snapshot: Arc<Mutex<PlayitSnapshot>>,
+    outbound_tx: mpsc::Sender<ClientRequest>,
+    shutdown_flag: Arc<AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
 }
 
 impl RunningPlayit {
-    /// Start `playitd.exe` against the resolved secret (bench `playit.toml`,
-    /// `secret.key`, or readable `%LOCALAPPDATA%`), without needing admin rights.
+    /// Start `playitd.exe` with structured IPC over its local Windows named pipe.
     pub fn start(layout: &BenchLayout) -> Result<Self, String> {
         if !layout.has_playit() {
             return Err(format!(
@@ -1579,8 +1669,8 @@ impl RunningPlayit {
         Self::spawn_with_secret(layout, Some(secret))
     }
 
-    /// Start `playitd.exe` in non-admin interactive claim mode, writing the
-    /// resulting `playit.toml` inside `<bench_root>/playit/playit.toml`.
+    /// Start `playitd.exe` with `--secret-path <bench>/playit/playit.toml` so
+    /// it enters `WaitingForSecret` over IPC and can receive `SetSecret`.
     pub fn start_claim(layout: &BenchLayout) -> Result<Self, String> {
         if !layout.has_playit() {
             return Err(format!(
@@ -1603,23 +1693,24 @@ impl RunningPlayit {
 
         let console_out = open_log(&layout.playit_console_log())?;
         let console_err = console_out.try_clone().map_err(|e| e.to_string())?;
+        let pipe_seq = PLAYIT_PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pipe_path = format!(
+            r"\\.\pipe\calcite-playit-{}-{pipe_seq}",
+            std::process::id()
+        );
+
+        let secret_path = match secret {
+            Some(PlayitSecretResolution::TomlFile { path, .. })
+            | Some(PlayitSecretResolution::RawKey { path, .. }) => path,
+            Some(PlayitSecretResolution::Missing) | None => layout.playit_bench_secret_path(),
+        };
 
         let mut command = Command::new(layout.playitd_exe());
-        match secret {
-            Some(PlayitSecretResolution::TomlFile { path, .. }) => {
-                command.arg("--secret-path").arg(path);
-            }
-            Some(PlayitSecretResolution::RawKey { key, .. }) => {
-                command.arg("--secret").arg(&key);
-                command.env("SECRET_KEY", &key);
-            }
-            Some(PlayitSecretResolution::Missing) | None => {
-                command
-                    .arg("--secret-path")
-                    .arg(layout.playit_bench_secret_path());
-            }
-        }
         command
+            .arg("--socket-path")
+            .arg(&pipe_path)
+            .arg("--secret-path")
+            .arg(secret_path)
             .arg("--log-path")
             .arg(layout.playit_log())
             .current_dir(layout.playit_dir())
@@ -1632,7 +1723,39 @@ impl RunningPlayit {
         let child = command
             .spawn()
             .map_err(|e| format!("Couldn't start playitd.exe: {e}"))?;
-        Ok(Self { child })
+
+        let snapshot = Arc::new(Mutex::new(PlayitSnapshot::default()));
+        let (outbound_tx, outbound_rx) = mpsc::channel();
+        let shutdown_flag = Arc::new(AtomicBool::new(false));
+        let worker_snapshot = Arc::clone(&snapshot);
+        let worker_shutdown = Arc::clone(&shutdown_flag);
+        let worker = std::thread::Builder::new()
+            .name("playit-ipc".to_string())
+            .spawn(move || {
+                run_playit_ipc_worker(pipe_path, worker_snapshot, outbound_rx, worker_shutdown);
+            })
+            .ok();
+
+        Ok(Self {
+            child,
+            snapshot,
+            outbound_tx,
+            shutdown_flag,
+            worker,
+        })
+    }
+
+    pub fn snapshot(&self) -> PlayitSnapshot {
+        self.snapshot
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn send_request(&self, request: ClientRequest) -> Result<(), String> {
+        self.outbound_tx
+            .send(request)
+            .map_err(|_| "Playit IPC channel closed.".to_string())
     }
 
     pub fn is_running(&mut self) -> bool {
@@ -1640,7 +1763,24 @@ impl RunningPlayit {
     }
 
     pub fn stop(&mut self) -> Result<(), String> {
-        kill_tree(&mut self.child)
+        let _ = self.outbound_tx.send(ClientRequest::Stop);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if matches!(self.child.try_wait(), Ok(Some(_))) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        self.shutdown_flag.store(true, Ordering::Release);
+        let result = if matches!(self.child.try_wait(), Ok(None)) {
+            kill_tree(&mut self.child)
+        } else {
+            Ok(())
+        };
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+        result
     }
 }
 
@@ -1648,6 +1788,143 @@ impl Drop for RunningPlayit {
     fn drop(&mut self) {
         let _ = self.stop();
     }
+}
+
+fn write_ipc_request(
+    pipe: &mut fs::File,
+    request_id: &mut u64,
+    request: &ClientRequest,
+) -> io::Result<()> {
+    let id = *request_id;
+    *request_id = request_id.saturating_add(1);
+    let mut line = encode_request(id, request);
+    line.push('\n');
+    pipe.write_all(line.as_bytes())?;
+    pipe.flush()
+}
+
+fn run_playit_ipc_worker(
+    pipe_path: String,
+    snapshot: Arc<Mutex<PlayitSnapshot>>,
+    outbound_rx: mpsc::Receiver<ClientRequest>,
+    shutdown_flag: Arc<AtomicBool>,
+) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut pipe = None;
+    while !shutdown_flag.load(Ordering::Acquire) && Instant::now() < deadline {
+        match fs::OpenOptions::new().read(true).write(true).open(&pipe_path) {
+            Ok(file) => {
+                pipe = Some(file);
+                break;
+            }
+            Err(_) => {
+                std::thread::sleep(Duration::from_millis(40));
+            }
+        }
+    }
+
+    let Some(mut pipe) = pipe else {
+        if !shutdown_flag.load(Ordering::Acquire)
+            && let Ok(mut guard) = snapshot.lock()
+        {
+            guard.last_error = Some("Timed out connecting to playitd IPC pipe.".to_string());
+            guard.revision += 1;
+        }
+        return;
+    };
+
+    let mut next_request_id: u64 = 1;
+    for init in [
+        ClientRequest::GetState,
+        ClientRequest::Subscribe,
+        ClientRequest::GetStatus,
+    ] {
+        if let Err(err) = write_ipc_request(&mut pipe, &mut next_request_id, &init) {
+            if let Ok(mut guard) = snapshot.lock() {
+                guard.last_error = Some(format!("Playit IPC write error: {err}"));
+                guard.revision += 1;
+            }
+            return;
+        }
+    }
+
+    let mut line_buf = String::new();
+    let mut raw_buf = [0u8; 8192];
+    while !shutdown_flag.load(Ordering::Acquire) {
+        while let Ok(req) = outbound_rx.try_recv() {
+            let is_stop = matches!(req, ClientRequest::Stop);
+            if write_ipc_request(&mut pipe, &mut next_request_id, &req).is_err() && is_stop {
+                return;
+            }
+        }
+
+        match peek_pipe_available(&pipe) {
+            Ok(0) => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Ok(avail) => {
+                let to_read = avail.min(raw_buf.len());
+                match pipe.read(&mut raw_buf[..to_read]) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        line_buf.push_str(&String::from_utf8_lossy(&raw_buf[..n]));
+                        while let Some(pos) = line_buf.find('\n') {
+                            let line: String = line_buf.drain(..=pos).collect();
+                            let trimmed = line.trim();
+                            if trimmed.is_empty() {
+                                continue;
+                            }
+                            if let Ok(msg) = parse_server_envelope(trimmed)
+                                && let Ok(mut guard) = snapshot.lock()
+                            {
+                                guard.apply_message(msg);
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+#[cfg(windows)]
+fn peek_pipe_available(file: &fs::File) -> io::Result<usize> {
+    use std::os::windows::io::AsRawHandle;
+
+    unsafe extern "system" {
+        fn PeekNamedPipe(
+            h_named_pipe: *mut std::ffi::c_void,
+            lp_buffer: *mut std::ffi::c_void,
+            n_buffer_size: u32,
+            lp_bytes_read: *mut u32,
+            lp_total_bytes_avail: *mut u32,
+            lp_bytes_left_this_message: *mut u32,
+        ) -> i32;
+    }
+
+    let mut total_avail: u32 = 0;
+    let ok = unsafe {
+        PeekNamedPipe(
+            file.as_raw_handle(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            &mut total_avail,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(total_avail as usize)
+    }
+}
+
+#[cfg(not(windows))]
+fn peek_pipe_available(_file: &fs::File) -> io::Result<usize> {
+    Ok(4096)
 }
 
 fn open_log(path: &Path) -> Result<fs::File, String> {

@@ -5,15 +5,17 @@
 //! derives the cheap UI snapshots the view polls once a second.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
 use crate::backend::{
-    self, BackupEntry, BenchComponent, BenchLayout, CachedPlayer, OnlinePlayer, PlayitInfo,
-    PlayitSecretSource, Properties, RunningBench, RunningPlayit, VelocityConfig, WorldDetails,
+    self, BackupEntry, BenchComponent, BenchLayout, CachedPlayer, OnlinePlayer, PlayitSecretSource,
+    Properties, RunningBench, RunningPlayit, VelocityConfig, WorldDetails,
 };
 use crate::metrics::{MetricsHistory, MetricsSampler, SysMetrics};
+use crate::playit_ipc::{ClientRequest, PlayitLifecycle, PlayitSnapshot};
 
 /// Player-management commands sent to Calcite's console.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,6 +59,7 @@ pub enum LifecycleMessage {
     StopDone(Result<(), String>),
     RestartDone(Result<(u32, Option<u32>), String>),
     PlayitStartDone(Result<(), String>),
+    PlayitClaimPoll { stage: String },
     PlayitClaimDone(Result<(), String>),
     PlayitStopDone(Result<(), String>),
     MoveDone(Result<(BenchLayout, Option<String>), String>),
@@ -165,7 +168,10 @@ pub struct BenchState {
     pub proxy_stack_enabled: bool,
     pub tunnel_phase: TunnelPhase,
     pub tunnel_error: Option<String>,
-    pub playit_info: PlayitInfo,
+    pub playit_snapshot: PlayitSnapshot,
+    pub claim_code: Option<String>,
+    pub claim_url: Option<String>,
+    pub claim_stage: Option<String>,
     pub playit_secret_source: PlayitSecretSource,
     pub playit_secret_path: Option<String>,
     pub moving: bool,
@@ -216,7 +222,8 @@ pub struct BenchState {
     /// Stat fingerprint of the log file at the last read, so an unchanged file
     /// is skipped without reading it.
     last_log_stat: Option<(u64, Option<std::time::SystemTime>)>,
-    last_playit_stat: Option<(u64, u64)>,
+    last_playit_rev: u64,
+    claim_cancelled: Arc<AtomicBool>,
 }
 
 impl BenchState {
@@ -239,7 +246,10 @@ impl BenchState {
             proxy_stack_enabled,
             tunnel_phase: TunnelPhase::NotInstalled,
             tunnel_error: None,
-            playit_info: PlayitInfo::default(),
+            playit_snapshot: PlayitSnapshot::default(),
+            claim_code: None,
+            claim_url: None,
+            claim_stage: None,
             playit_secret_source: PlayitSecretSource::Missing,
             playit_secret_path: None,
             moving: false,
@@ -275,7 +285,8 @@ impl BenchState {
             sender,
             last_players_parse: 0,
             last_log_stat: None,
-            last_playit_stat: None,
+            last_playit_rev: 0,
+            claim_cancelled: Arc::new(AtomicBool::new(false)),
         };
         state.refresh_static();
         state.phase = if state.layout.is_ready_for_mode(state.proxy_stack_enabled) {
@@ -347,7 +358,6 @@ impl BenchState {
         self.backup_entries = backend::list_backup_entries(&self.layout);
         self.proxy_stack_enabled = backend::load_proxy_stack_enabled(&self.layout);
         self.refresh_playit_secret_status();
-        self.playit_info = backend::read_playit_info(&self.layout);
         self.refresh_world();
     }
 
@@ -565,8 +575,12 @@ impl BenchState {
                     self.playit_starting = false;
                     match result {
                         Ok(()) => {
-                            self.tunnel_phase = TunnelPhase::Running;
                             self.tunnel_error = None;
+                            if matches!(self.playit_snapshot.lifecycle, PlayitLifecycle::Running) {
+                                self.tunnel_phase = TunnelPhase::Running;
+                            } else {
+                                self.tunnel_phase = TunnelPhase::Starting;
+                            }
                         }
                         Err(message) => {
                             self.tunnel_phase = TunnelPhase::Failed;
@@ -574,12 +588,27 @@ impl BenchState {
                         }
                     }
                 }
+                LifecycleMessage::PlayitClaimPoll { stage } => {
+                    if self.tunnel_phase == TunnelPhase::Claiming {
+                        self.claim_stage = Some(stage);
+                    }
+                }
                 LifecycleMessage::PlayitClaimDone(result) => {
                     self.playit_starting = false;
+                    self.claim_code = None;
+                    self.claim_url = None;
+                    self.claim_stage = None;
                     match result {
                         Ok(()) => {
-                            self.tunnel_phase = TunnelPhase::Claiming;
                             self.tunnel_error = None;
+                            self.refresh_playit_secret_status();
+                            if matches!(self.playit_snapshot.lifecycle, PlayitLifecycle::Running) {
+                                self.tunnel_phase = TunnelPhase::Running;
+                            } else {
+                                self.tunnel_phase = TunnelPhase::Starting;
+                            }
+                            self.action_note =
+                                Some("Playit.gg agent claimed and connected.".to_string());
                         }
                         Err(message) => {
                             self.tunnel_phase = TunnelPhase::Failed;
@@ -589,6 +618,12 @@ impl BenchState {
                 }
                 LifecycleMessage::PlayitStopDone(result) => {
                     self.playit_stopping = false;
+                    self.claim_code = None;
+                    self.claim_url = None;
+                    self.claim_stage = None;
+                    self.playit_snapshot = PlayitSnapshot::default();
+                    self.last_playit_rev = 0;
+                    self.refresh_playit_secret_status();
                     match result {
                         Ok(()) => {
                             self.tunnel_phase = self.initial_tunnel_phase();
@@ -608,7 +643,8 @@ impl BenchState {
                             self.layout = new_layout;
                             self.metrics.set_bench_root(self.layout.root());
                             self.last_log_stat = None;
-                            self.last_playit_stat = None;
+                            self.last_playit_rev = 0;
+                            self.playit_snapshot = PlayitSnapshot::default();
                             self.selected_log = None;
                             self.refresh_static();
                             self.config_reload_pending = true;
@@ -662,9 +698,9 @@ impl BenchState {
                                 self.metrics.set_pids(None, None);
                             }
                             self.action_note = Some(if enabled {
-                                "Velocity, Geyser & Playit.gg mode enabled.".to_string()
+                                "Velocity & Geyser enabled (Java + Bedrock).".to_string()
                             } else {
-                                "Velocity, Geyser & Playit.gg turned off (Java-only direct mode).".to_string()
+                                "Velocity & Geyser turned off (Java-only direct mode).".to_string()
                             });
                         }
                         Err(message) => {
@@ -857,7 +893,9 @@ impl BenchState {
                 changed = true;
             }
         }
-        if self.tunnel_phase.is_active() {
+        if !self.playit_starting
+            && (self.tunnel_phase.is_active() || self.tunnel_phase == TunnelPhase::Starting)
+        {
             let alive = {
                 let mut playit = self.playit.lock().expect("playit lock");
                 playit
@@ -866,7 +904,11 @@ impl BenchState {
                     .unwrap_or(false)
             };
             if !alive {
+                self.claim_cancelled.store(true, Ordering::Release);
                 self.playit.lock().expect("playit lock").take();
+                self.claim_code = None;
+                self.claim_url = None;
+                self.claim_stage = None;
                 self.tunnel_phase = if self.layout.resolve_playit_secret().is_configured() {
                     TunnelPhase::Failed
                 } else {
@@ -882,31 +924,58 @@ impl BenchState {
         changed
     }
 
-    /// Poll Playit.gg log files and claim state; returns true if anything changed.
+    /// Poll `RunningPlayit`'s live `playit-ipc` snapshot and secret state; returns true if anything changed.
     pub fn poll_playit(&mut self) -> bool {
-        let log_len = std::fs::metadata(self.layout.playit_log())
-            .map(|m| m.len())
-            .unwrap_or(0);
-        let console_len = std::fs::metadata(self.layout.playit_console_log())
-            .map(|m| m.len())
-            .unwrap_or(0);
-        let stat = (log_len, console_len);
         let mut changed = false;
-        if self.last_playit_stat != Some(stat) {
-            self.last_playit_stat = Some(stat);
-            self.playit_info = backend::read_playit_info(&self.layout);
+
+        let latest_snapshot = {
+            let guard = self.playit.lock().expect("playit lock");
+            guard.as_ref().map(|running| running.snapshot())
+        };
+
+        if let Some(snapshot) = latest_snapshot
+            && snapshot.revision != self.last_playit_rev
+        {
+            self.last_playit_rev = snapshot.revision;
+            self.playit_snapshot = snapshot;
             changed = true;
+
+            if self.tunnel_phase != TunnelPhase::Stopping {
+                match &self.playit_snapshot.lifecycle {
+                    PlayitLifecycle::Running => {
+                        self.tunnel_phase = TunnelPhase::Running;
+                        self.tunnel_error = None;
+                    }
+                    PlayitLifecycle::Starting => {
+                        if !matches!(self.tunnel_phase, TunnelPhase::Claiming) {
+                            self.tunnel_phase = TunnelPhase::Starting;
+                        }
+                    }
+                    PlayitLifecycle::WaitingForSecret => {
+                        if self.tunnel_phase != TunnelPhase::Claiming {
+                            self.tunnel_phase = TunnelPhase::NeedsClaim;
+                        }
+                    }
+                    PlayitLifecycle::HasInvalidSecret(msg)
+                    | PlayitLifecycle::DisabledOverLimit(msg)
+                    | PlayitLifecycle::Error(msg) => {
+                        self.tunnel_phase = TunnelPhase::Failed;
+                        self.tunnel_error = Some(msg.clone());
+                    }
+                    PlayitLifecycle::Stopping => {
+                        if self.tunnel_phase.is_active() {
+                            self.tunnel_phase = TunnelPhase::Stopping;
+                        }
+                    }
+                }
+            }
         }
+
         let prev_source = self.playit_secret_source;
         self.refresh_playit_secret_status();
         if self.playit_secret_source != prev_source {
             changed = true;
-            if self.tunnel_phase == TunnelPhase::Claiming
-                && self.layout.resolve_playit_secret().is_configured()
-            {
-                self.tunnel_phase = TunnelPhase::Running;
-                self.tunnel_error = None;
-            } else if self.tunnel_phase == TunnelPhase::NeedsClaim
+            if self.tunnel_phase == TunnelPhase::NeedsClaim
                 && self.layout.resolve_playit_secret().is_configured()
             {
                 self.tunnel_phase = TunnelPhase::Stopped;
@@ -935,6 +1004,8 @@ impl BenchState {
         }
         self.playit_starting = true;
         self.tunnel_error = None;
+        self.last_playit_rev = 0;
+        self.playit_snapshot = PlayitSnapshot::default();
         self.tunnel_phase = TunnelPhase::Starting;
         let layout = self.layout.clone();
         let sender = self.sender.clone();
@@ -951,8 +1022,9 @@ impl BenchState {
         });
     }
 
-    /// Start `playitd.exe` in non-admin claim mode so the user can claim via
-    /// browser without needing `%LOCALAPPDATA%\playit_gg` or admin privileges.
+    /// Claim a new Playit.gg agent in the browser without needing `%LOCALAPPDATA%\playit_gg`
+    /// or admin privileges: starts `playitd` over IPC, polls `/claim/setup` + `/claim/exchange`,
+    /// and delivers the obtained secret via `ClientRequest::SetSecret`.
     pub fn start_tunnel_claim(&mut self) {
         if self.tunnel_phase.is_busy() || self.tunnel_phase.is_active() {
             return;
@@ -962,29 +1034,138 @@ impl BenchState {
             self.tunnel_phase = TunnelPhase::Failed;
             return;
         }
-        self.playit_starting = true;
+        let _ = backend::clear_playit_secret(&self.layout);
+        self.refresh_playit_secret_status();
+
+        let code = backend::generate_claim_code();
+        let url = backend::playit_claim_url(&code);
+        self.claim_cancelled.store(false, Ordering::Release);
+        let cancelled = Arc::clone(&self.claim_cancelled);
+
+        self.claim_code = Some(code.clone());
+        self.claim_url = Some(url);
+        self.claim_stage = Some("Open claim link in your browser…".to_string());
         self.tunnel_error = None;
-        self.tunnel_phase = TunnelPhase::Starting;
+        self.last_playit_rev = 0;
+        self.playit_snapshot = PlayitSnapshot::default();
+        self.tunnel_phase = TunnelPhase::Claiming;
+
         let layout = self.layout.clone();
         let sender = self.sender.clone();
         let playit = Arc::clone(&self.playit);
         thread::spawn(move || {
-            let result = match RunningPlayit::start_claim(&layout) {
+            match RunningPlayit::start_claim(&layout) {
                 Ok(running) => {
                     *playit.lock().expect("playit lock") = Some(running);
-                    Ok(())
                 }
-                Err(message) => Err(message),
-            };
-            let _ = sender.send(LifecycleMessage::PlayitClaimDone(result));
+                Err(message) => {
+                    let _ = sender.send(LifecycleMessage::PlayitClaimDone(Err(message)));
+                    return;
+                }
+            }
+
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
+            let mut last_stage = String::new();
+            let mut approved = false;
+
+            while !cancelled.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                match backend::poll_playit_claim_setup(&code) {
+                    Ok(state) => match state.as_str() {
+                        "UserAccepted" => {
+                            approved = true;
+                            break;
+                        }
+                        "UserRejected" => {
+                            let _ = sender.send(LifecycleMessage::PlayitClaimDone(Err(
+                                "Claim was rejected in browser.".to_string(),
+                            )));
+                            return;
+                        }
+                        "WaitingForUser" => {
+                            let next = "Approve the agent in your browser…".to_string();
+                            if next != last_stage {
+                                last_stage = next.clone();
+                                let _ = sender.send(LifecycleMessage::PlayitClaimPoll { stage: next });
+                            }
+                        }
+                        _ => {
+                            let next = "Open the claim link in your browser to link this server…".to_string();
+                            if next != last_stage {
+                                last_stage = next.clone();
+                                let _ = sender.send(LifecycleMessage::PlayitClaimPoll { stage: next });
+                            }
+                        }
+                    },
+                    Err(err) => {
+                        let next = format!("Waiting for Playit API ({err})…");
+                        if next != last_stage {
+                            last_stage = next.clone();
+                            let _ = sender.send(LifecycleMessage::PlayitClaimPoll { stage: next });
+                        }
+                    }
+                }
+
+                for _ in 0..10 {
+                    if cancelled.load(Ordering::Acquire) {
+                        return;
+                    }
+                    thread::sleep(std::time::Duration::from_millis(200));
+                }
+            }
+
+            if cancelled.load(Ordering::Acquire) {
+                return;
+            }
+            if !approved {
+                let _ = sender.send(LifecycleMessage::PlayitClaimDone(Err(
+                    "Browser claim timed out after 5 minutes.".to_string(),
+                )));
+                return;
+            }
+
+            let _ = sender.send(LifecycleMessage::PlayitClaimPoll {
+                stage: "Exchanging claim secret with Playit…".to_string(),
+            });
+
+            for _ in 0..15 {
+                if cancelled.load(Ordering::Acquire) {
+                    return;
+                }
+                match backend::exchange_playit_claim(&code) {
+                    Ok(Some(secret)) => {
+                        let send_res = {
+                            let guard = playit.lock().expect("playit lock");
+                            match guard.as_ref() {
+                                Some(running) => running.send_request(ClientRequest::SetSecret(secret)),
+                                None => Err("Playit daemon stopped before receiving secret.".to_string()),
+                            }
+                        };
+                        let _ = sender.send(LifecycleMessage::PlayitClaimDone(send_res));
+                        return;
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        let _ = sender.send(LifecycleMessage::PlayitClaimDone(Err(err)));
+                        return;
+                    }
+                }
+                thread::sleep(std::time::Duration::from_millis(1000));
+            }
+
+            let _ = sender.send(LifecycleMessage::PlayitClaimDone(Err(
+                "Timed out exchanging Playit claim secret.".to_string(),
+            )));
         });
     }
 
     /// Stop the Playit.gg tunnel daemon in a background worker.
     pub fn stop_tunnel(&mut self) {
-        if self.playit_stopping || !self.tunnel_phase.is_active() {
+        if self.playit_stopping
+            || (!self.tunnel_phase.is_active() && self.tunnel_phase != TunnelPhase::Starting)
+        {
             return;
         }
+        self.claim_cancelled.store(true, Ordering::Release);
         self.playit_stopping = true;
         self.tunnel_phase = TunnelPhase::Stopping;
         let sender = self.sender.clone();
@@ -1070,15 +1251,11 @@ impl BenchState {
         });
     }
 
-    /// Turn Velocity, Geyser/Floodgate, and Playit.gg on or off together.
-    /// When turning off, Playit is stopped, Velocity is skipped, and Calcite
-    /// switches to direct Java listening (`0.0.0.0:25565`, `velocity-forwarding=false`).
+    /// Turn Velocity and Geyser/Floodgate on or off together (Bedrock support vs
+    /// Java-only direct mode). Playit.gg is controlled independently.
     pub fn set_proxy_stack_enabled(&mut self, enabled: bool) {
         if self.phase.is_busy() || self.setting_up || self.moving {
             return;
-        }
-        if !enabled && self.tunnel_phase.is_active() {
-            self.stop_tunnel();
         }
         let was_running = self.phase.is_running();
         if was_running {
@@ -1117,39 +1294,15 @@ impl BenchState {
                     };
                     self.error = None;
                     self.action_note = Some(if enabled {
-                        "Velocity, Geyser & Playit.gg mode enabled.".to_string()
+                        "Velocity & Geyser enabled (Java + Bedrock).".to_string()
                     } else {
-                        "Velocity, Geyser & Playit.gg turned off (Java-only direct mode).".to_string()
+                        "Velocity & Geyser turned off (Java-only direct mode).".to_string()
                     });
                 }
                 Err(err) => {
                     self.error = Some(err);
                 }
             }
-        }
-    }
-
-    /// Start the server (and Velocity + Playit.gg if proxy stack is enabled and ready).
-    pub fn start_all(&mut self) {
-        if !self.phase.is_running() && !self.phase.is_busy() {
-            self.start();
-        }
-        if self.proxy_stack_enabled
-            && self.layout.is_playit_ready()
-            && !self.tunnel_phase.is_active()
-            && !self.tunnel_phase.is_busy()
-        {
-            self.start_tunnel();
-        }
-    }
-
-    /// Stop the server, Velocity, and Playit.gg together.
-    pub fn stop_all(&mut self) {
-        if self.tunnel_phase.is_active() {
-            self.stop_tunnel();
-        }
-        if self.phase.is_running() || self.phase.is_busy() {
-            self.stop();
         }
     }
 
