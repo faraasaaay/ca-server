@@ -1,0 +1,1614 @@
+//! Self-contained server bench management for the Calcite control UI.
+//!
+//! The app owns its own `<app data dir>/calcite-bench` directory and can set it
+//! up from scratch (download Calcite, Velocity, Geyser and Floodgate, write
+//! configs) and run it (Calcite + Velocity). No PowerShell script and no
+//! external folder are required.
+//!
+//! Everything here is plain `std` + a tiny synchronous HTTP client, so it has
+//! no GPUI dependency and can be unit-tested with `cargo test --lib`.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+// ---------------------------------------------------------------------------
+// Layout
+// ---------------------------------------------------------------------------
+
+/// Directory layout of an app-managed server bench.
+///
+/// ```text
+/// <root>/
+///   jdk25/                 bundled JDK (java.exe used for Velocity)
+///   calcite/               Calcite server directory (calcite.exe, world, logs)
+///   velocity/              Velocity proxy directory
+///   logs/calcite.out.log   Calcite stdout/stderr captured by the app
+///   logs/velocity.log      Velocity stdout/stderr captured by the app
+///   downloads/             temporary download cache
+/// ```
+#[derive(Clone, Debug)]
+pub struct BenchLayout {
+    root: PathBuf,
+}
+
+impl BenchLayout {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+
+    /// Default bench location under the user's local app data.
+    pub fn default_root() -> PathBuf {
+        let base = dirs_app_data();
+        base.join("CalciteControl")
+            .join("calcite-bench")
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn jdk_dir(&self) -> PathBuf {
+        self.root.join("jdk25")
+    }
+
+    pub fn calcite_dir(&self) -> PathBuf {
+        self.root.join("calcite")
+    }
+
+    pub fn velocity_dir(&self) -> PathBuf {
+        self.root.join("velocity")
+    }
+
+    pub fn velocity_plugins_dir(&self) -> PathBuf {
+        self.velocity_dir().join("plugins")
+    }
+
+    pub fn logs_dir(&self) -> PathBuf {
+        self.root.join("logs")
+    }
+
+    pub fn downloads_dir(&self) -> PathBuf {
+        self.root.join("downloads")
+    }
+
+    pub fn calcite_exe(&self) -> PathBuf {
+        self.calcite_dir().join("calcite.exe")
+    }
+
+    pub fn calcite_log(&self) -> PathBuf {
+        self.logs_dir().join("calcite.log")
+    }
+
+    pub fn velocity_log(&self) -> PathBuf {
+        self.logs_dir().join("velocity.log")
+    }
+
+    pub fn calcite_properties(&self) -> PathBuf {
+        self.calcite_dir().join("calcite.properties")
+    }
+
+    pub fn server_properties(&self) -> PathBuf {
+        self.calcite_dir().join("server.properties")
+    }
+
+    /// Calcite writes its own `logs/latest.log`, shown as the live console.
+    pub fn latest_log(&self) -> PathBuf {
+        self.calcite_dir().join("logs").join("latest.log")
+    }
+
+    pub fn velocity_toml(&self) -> PathBuf {
+        self.velocity_dir().join("velocity.toml")
+    }
+
+    pub fn velocity_secret_file(&self) -> PathBuf {
+        self.velocity_dir().join("forwarding.secret")
+    }
+
+    pub fn velocity_jar(&self) -> PathBuf {
+        self.velocity_dir().join("velocity.jar")
+    }
+
+    pub fn eula_file(&self) -> PathBuf {
+        self.calcite_dir().join("eula.txt")
+    }
+
+    pub fn usercache(&self) -> PathBuf {
+        self.calcite_dir().join("usercache.json")
+    }
+
+    // ---- Playit.gg tunnel ----
+
+    /// The Playit agent binaries live here (`playitd.exe` is the daemon).
+    pub fn playit_dir(&self) -> PathBuf {
+        self.root.join("playit")
+    }
+
+    pub fn playitd_exe(&self) -> PathBuf {
+        self.playit_dir().join("playitd.exe")
+    }
+
+    /// The tunnel daemon writes its own log here.
+    pub fn playit_log(&self) -> PathBuf {
+        self.logs_dir().join("playit.log")
+    }
+
+    /// Playit stores its claim secret here on Windows (portable mode):
+    /// `%LOCALAPPDATA%\playit_gg\playit.toml`.
+    pub fn playit_secret_path() -> PathBuf {
+        dirs_app_data().join("playit_gg").join("playit.toml")
+    }
+
+    /// True when the Playit daemon binary is present.
+    pub fn has_playit(&self) -> bool {
+        self.playitd_exe().is_file()
+    }
+
+    /// True when the daemon binary and a claimed secret both exist.
+    pub fn is_playit_ready(&self) -> bool {
+        self.has_playit() && Self::playit_secret_path().is_file()
+    }
+
+    /// Locate `java.exe` under the bench's bundled JDK.
+    pub fn find_java(&self) -> Option<PathBuf> {
+        find_file(&self.jdk_dir(), "java.exe")
+    }
+
+    /// True when the bench has everything needed to start.
+    pub fn is_ready(&self) -> bool {
+        self.calcite_exe().is_file()
+            && self.velocity_jar().is_file()
+            && self.find_java().is_some()
+    }
+
+    /// Readiness broken down for the setup panel.
+    pub fn readiness(&self) -> Vec<BenchComponent> {
+        vec![
+            BenchComponent {
+                name: "Calcite",
+                hint: "Minecraft 26.3 server executable",
+                present: self.calcite_exe().is_file(),
+            },
+            BenchComponent {
+                name: "Velocity",
+                hint: "Proxy on port 25565",
+                present: self.velocity_jar().is_file(),
+            },
+            BenchComponent {
+                name: "JDK 25",
+                hint: "Runs Velocity",
+                present: self.find_java().is_some(),
+            },
+            BenchComponent {
+                name: "Geyser & Floodgate",
+                hint: "Bedrock client support",
+                present: self.velocity_plugins_dir().join("Geyser-Velocity.jar").is_file()
+                    && self.velocity_plugins_dir().join("Floodgate-Velocity.jar").is_file(),
+            },
+            BenchComponent {
+                name: "Playit.gg",
+                hint: "Tunnel for players outside your network",
+                present: self.is_playit_ready(),
+            },
+        ]
+    }
+}
+
+/// One component's presence in the bench setup.
+#[derive(Clone, Debug)]
+pub struct BenchComponent {
+    pub name: &'static str,
+    pub hint: &'static str,
+    pub present: bool,
+}
+
+fn dirs_app_data() -> PathBuf {
+    if let Some(dir) = std::env::var_os("LOCALAPPDATA") {
+        return PathBuf::from(dir);
+    }
+    if let Some(dir) = std::env::var_os("APPDATA") {
+        return PathBuf::from(dir);
+    }
+    if let Some(dir) = std::env::var_os("HOME") {
+        return PathBuf::from(dir).join(".local").join("share");
+    }
+    PathBuf::from(".")
+}
+
+fn find_file(root: &Path, file_name: &str) -> Option<PathBuf> {
+    let direct = root.join(file_name);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.file_name().and_then(|n| n.to_str()) == Some(file_name) {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// HTTP downloads (synchronous, pure std, used from a background thread)
+// ---------------------------------------------------------------------------
+
+/// A tiny blocking HTTP client for `http(s)` downloads.
+///
+/// TLS is delegated to the system `curl` executable that ships with Windows 10+
+/// and macOS, which keeps this crate free of a TLS dependency. When `curl` is
+/// not available an `http://` URL is fetched directly over a TCP socket.
+pub fn download_file(url: &str, destination: &Path) -> Result<(), String> {
+    if let Some(parent) = destination.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("Couldn't create {}: {e}", parent.display()))?;
+    }
+
+    if let Some(curl) = find_on_path("curl.exe").or_else(|| find_on_path("curl")) {
+        return download_with_curl(&curl, url, destination);
+    }
+    if url.starts_with("http://") {
+        return download_plain_http(url, destination);
+    }
+    Err(format!(
+        "curl was not found; cannot download over HTTPS from {url}"
+    ))
+}
+
+fn download_with_curl(curl: &Path, url: &str, destination: &Path) -> Result<(), String> {
+    let status = Command::new(curl)
+        .arg("-L")
+        .arg("-sS")
+        .arg("--fail")
+        .arg("--retry")
+        .arg("2")
+        .arg("-o")
+        .arg(destination)
+        .arg(url)
+        .status()
+        .map_err(|e| format!("Couldn't run curl: {e}"))?;
+    if !status.success() {
+        return Err(format!("Download failed ({status}) for {url}"));
+    }
+    let len = fs::metadata(destination).map_err(|e| e.to_string())?.len();
+    if len == 0 {
+        return Err(format!("Download produced an empty file for {url}"));
+    }
+    Ok(())
+}
+
+fn download_plain_http(url: &str, destination: &Path) -> Result<(), String> {
+    let (host, port, path) = parse_http_url(url)?;
+    let addr = (host.as_str(), port)
+        .to_socket_addrs()
+        .map_err(|e| format!("Couldn't resolve {host}: {e}"))?
+        .next()
+        .ok_or_else(|| format!("Couldn't resolve {host}"))?;
+    let mut stream =
+        TcpStream::connect_timeout(&addr, Duration::from_secs(15)).map_err(|e| e.to_string())?;
+    stream.set_read_timeout(Some(Duration::from_secs(60))).ok();
+    let request = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: CalciteControl\r\nConnection: close\r\n\r\n"
+    );
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|e| e.to_string())?;
+
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).map_err(|e| e.to_string())?;
+    let split = response
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| "Malformed HTTP response".to_string())?;
+    let header = String::from_utf8_lossy(&response[..split]);
+    let status_line = header.lines().next().unwrap_or("");
+    if !status_line.contains(" 200") && !status_line.contains(" 30") {
+        return Err(format!("HTTP error: {status_line}"));
+    }
+    let body = &response[split + 4..];
+    fs::write(destination, body).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn parse_http_url(url: &str) -> Result<(String, u16, String), String> {
+    let rest = url
+        .strip_prefix("http://")
+        .ok_or_else(|| format!("Unsupported URL: {url}"))?;
+    let (authority, path) = match rest.find('/') {
+        Some(ix) => (&rest[..ix], &rest[ix..]),
+        None => (rest, "/"),
+    };
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) => (h.to_string(), p.parse::<u16>().map_err(|e| e.to_string())?),
+        None => (authority.to_string(), 80),
+    };
+    Ok((host, port, path.to_string()))
+}
+
+/// Fetch a URL into a string (bounded to `max_bytes`).
+pub fn fetch_text(url: &str, max_bytes: usize) -> Result<String, String> {
+    let tmp = std::env::temp_dir().join(format!("calcite-control-{}.txt", checksum(url)));
+    download_file(url, &tmp)?;
+    let text = fs::read_to_string(&tmp).map_err(|e| e.to_string())?;
+    let _ = fs::remove_file(&tmp);
+    let text = if text.len() > max_bytes {
+        text[..max_bytes].to_string()
+    } else {
+        text
+    };
+    Ok(text)
+}
+
+fn checksum(text: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in text.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100_0000_01b3);
+    }
+    hash
+}
+
+fn find_on_path(exe: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        let candidate = dir.join(exe);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Extract a zip archive. Uses PowerShell `Expand-Archive` on Windows (always
+/// available) and `unzip` elsewhere.
+pub fn extract_zip(archive: &Path, destination: &Path) -> Result<(), String> {
+    fs::create_dir_all(destination).map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    {
+        let script = format!(
+            "$ErrorActionPreference='Stop'; Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
+            ps_escape(&archive.to_string_lossy()),
+            ps_escape(&destination.to_string_lossy())
+        );
+        let status = Command::new("powershell")
+            .arg("-NoProfile")
+            .arg("-ExecutionPolicy")
+            .arg("Bypass")
+            .arg("-Command")
+            .arg(script)
+            .status()
+            .map_err(|e| format!("Couldn't run PowerShell to extract archive: {e}"))?;
+        if !status.success() {
+            return Err(format!("Archive extraction failed ({status})"));
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let status = Command::new("unzip")
+            .arg("-o")
+            .arg(archive)
+            .arg("-d")
+            .arg(destination)
+            .status()
+            .map_err(|e| format!("Couldn't run unzip: {e}"))?;
+        if !status.success() {
+            return Err(format!("Archive extraction failed ({status})"));
+        }
+        Ok(())
+    }
+}
+
+fn ps_escape(text: &str) -> String {
+    text.replace('\'', "''")
+}
+
+/// The URL of the Calcite nightly Windows archive. Kept in one place so the
+/// setup UI and the docs stay in step.
+pub const CALCITE_URL: &str =
+    "https://github.com/ellipog/calcite/releases/download/nightly-26.3/calcite-windows-x64.zip";
+
+/// Geyser and Floodgate download URLs (latest builds, Velocity variants).
+pub const GEYSER_URL: &str =
+    "https://download.geysermc.org/v2/projects/geyser/versions/latest/builds/latest/downloads/velocity";
+pub const FLOODGATE_URL: &str =
+    "https://download.geysermc.org/v2/projects/floodgate/versions/latest/builds/latest/downloads/velocity";
+
+/// Playit.gg Windows x64 daemon (the signed `playitd` agent).
+pub const PLAYITD_URL: &str =
+    "https://github.com/playit-cloud/playit-agent/releases/latest/download/playitd-windows-x86_64-signed.exe";
+
+/// Latest Velocity "server:default" download descriptor from the PaperMC API.
+///
+/// The API base is configurable in one place so a future API change is a
+/// one-line update.
+pub fn resolve_velocity_download() -> Result<(String, String), String> {
+    let project_url = "https://fill.papermc.io/v3/projects/velocity";
+    let project = fetch_text(project_url, 512 * 1024)?;
+
+    // Shape: {"project":{...},"versions":{"4.0.0":["4.4.1",...],"3.0.0":[...]}}
+    let (group, version) = first_velocity_version(&project)
+        .ok_or_else(|| "Couldn't find a Velocity version in the PaperMC API response".to_string())?;
+
+    let builds_url = format!("{project_url}/versions/{group}/builds");
+    let builds = fetch_text(&builds_url, 512 * 1024)?;
+    let Some(build) = find_build_number(&builds) else {
+        return Err("Couldn't find a Velocity build".to_string());
+    };
+
+    let meta_url = format!("{project_url}/versions/{group}/builds/{build}");
+    let meta = fetch_text(&meta_url, 512 * 1024)?;
+    let url = find_download_url(&meta)
+        .ok_or_else(|| "Couldn't find the Velocity download URL".to_string())?;
+    Ok((url, version))
+}
+
+/// From `"versions":{"<group>":["<version>",...]}`, return the first group and
+/// the first version in its array, matching `setup.ps1` (first property, first
+/// value).
+fn first_velocity_version(project_json: &str) -> Option<(String, String)> {
+    let versions_at = project_json.find("\"versions\"")?;
+    let after = &project_json[versions_at + "\"versions\"".len()..];
+    let after = after.trim_start().strip_prefix(':')?.trim_start();
+    let after = after.strip_prefix('{')?.trim_start();
+    let (group, rest) = take_json_string(after)?;
+    let rest = rest.trim_start().strip_prefix(':')?.trim_start();
+    let rest = rest.strip_prefix('[')?.trim_start();
+    let (version, _) = take_json_string(rest)?;
+    Some((group, version))
+}
+
+fn take_json_string(text: &str) -> Option<(String, &str)> {
+    let text = text.trim_start().strip_prefix('"')?;
+    let end = text.find('"')?;
+    Some((text[..end].to_string(), &text[end + 1..]))
+}
+
+/// The newest build is the first `"id": <number>` in the builds list.
+fn find_build_number(text: &str) -> Option<u64> {
+    // The builds payload is an array of objects: [{"id":123,"channel":"...",...}]
+    let rest = text.trim_start().strip_prefix('[')?.trim_start();
+    let rest = rest.strip_prefix('{')?;
+    let id_at = rest.find("\"id\"")?;
+    let after = &rest[id_at + 4..];
+    let after = after.trim_start().strip_prefix(':')?.trim_start();
+    let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<u64>().ok()
+}
+
+/// `downloads."server:default".url` in the build metadata.
+fn find_download_url(meta_json: &str) -> Option<String> {
+    let at = meta_json.find("\"server:default\"")?;
+    let after = &meta_json[at + "\"server:default\"".len()..];
+    find_json_string(after, "url")
+}
+
+fn find_json_string(text: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let start = text.find(&needle)? + needle.len();
+    let rest = text[start..].trim_start().strip_prefix(':')?.trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Properties and TOML-like config
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default)]
+pub struct Properties {
+    entries: Vec<(String, String)>,
+}
+
+impl Properties {
+    pub fn parse(text: &str) -> Self {
+        let mut entries = Vec::new();
+        for raw in text.lines() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            entries.push((key.trim().to_string(), value.trim().to_string()));
+        }
+        Self { entries }
+    }
+
+    pub fn load(path: &Path) -> io::Result<Self> {
+        Ok(Self::parse(&fs::read_to_string(path)?))
+    }
+
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.entries
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    }
+
+    pub fn set(&mut self, key: &str, value: impl Into<String>) {
+        let value = value.into();
+        if let Some(entry) = self.entries.iter_mut().find(|(k, _)| k == key) {
+            entry.1 = value;
+        } else {
+            self.entries.push((key.to_string(), value));
+        }
+    }
+
+    pub fn render(&self) -> String {
+        let mut out = String::new();
+        for (key, value) in &self.entries {
+            out.push_str(key);
+            out.push('=');
+            out.push_str(value);
+            out.push('\n');
+        }
+        out
+    }
+
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(path, self.render())
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct VelocityConfig {
+    values: BTreeMap<String, String>,
+    servers: BTreeMap<String, String>,
+}
+
+impl VelocityConfig {
+    pub fn parse(text: &str) -> Self {
+        let mut values = BTreeMap::new();
+        let mut servers = BTreeMap::new();
+        let mut in_servers = false;
+        for raw in text.lines() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if line.starts_with('[') && line.ends_with(']') {
+                in_servers = line == "[servers]";
+                continue;
+            }
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            let key = key.trim();
+            let value = unquote_toml_value(value.trim());
+            if in_servers {
+                servers.insert(key.to_string(), value);
+            } else {
+                values.insert(key.to_string(), value);
+            }
+        }
+        Self { values, servers }
+    }
+
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.values.get(key).map(String::as_str)
+    }
+
+    pub fn server(&self, name: &str) -> Option<&str> {
+        self.servers.get(name).map(String::as_str)
+    }
+
+    pub fn servers(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.servers.iter().map(|(k, v)| (k.as_str(), v.as_str()))
+    }
+
+    pub fn bind(&self) -> Option<&str> {
+        self.get("bind")
+    }
+
+    pub fn online_mode(&self) -> Option<bool> {
+        self.get("online-mode").map(|v| v == "true")
+    }
+
+    pub fn forwarding_mode(&self) -> Option<&str> {
+        self.get("player-info-forwarding-mode")
+    }
+
+    /// Rewrite `bind` in the original file, preserving every other line.
+    pub fn with_bind(text: &str, bind: &str) -> String {
+        replace_toml_key(text, "bind", bind)
+    }
+}
+
+fn unquote_toml_value(value: &str) -> String {
+    let value = value.trim();
+    let value = value.strip_prefix('"').unwrap_or(value);
+    let value = value.strip_suffix('"').unwrap_or(value);
+    value.to_string()
+}
+
+fn replace_toml_key(text: &str, key: &str, new_value: &str) -> String {
+    let mut out = String::new();
+    let mut replaced = false;
+    for raw in text.lines() {
+        let line = raw.trim_start();
+        if !replaced && line.starts_with(key) {
+            if line
+                .strip_prefix(key)
+                .and_then(|r| r.trim_start().strip_prefix('='))
+                .is_some()
+            {
+                let indent = &raw[..raw.len() - line.len()];
+                out.push_str(indent);
+                out.push_str(key);
+                out.push_str(" = \"");
+                out.push_str(new_value);
+                out.push_str("\"\n");
+                replaced = true;
+                continue;
+            }
+        }
+        out.push_str(raw);
+        out.push('\n');
+    }
+    if !replaced {
+        out.push_str(key);
+        out.push_str(" = \"");
+        out.push_str(new_value);
+        out.push_str("\"\n");
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Setup
+// ---------------------------------------------------------------------------
+
+/// Progress messages emitted while setting the bench up.
+#[derive(Clone, Debug)]
+pub struct SetupProgress {
+    pub step: String,
+    pub detail: String,
+}
+
+fn log_progress(
+    on_progress: &mut dyn FnMut(SetupProgress),
+    step: &str,
+    detail: impl Into<String>,
+) {
+    on_progress(SetupProgress {
+        step: step.to_string(),
+        detail: detail.into(),
+    });
+}
+
+/// How an existing Calcite folder is laid out, for import.
+///
+/// This matches the standard bench layout produced by the original PowerShell
+/// setup:
+/// ```text
+/// <source>/
+///   jdk25/                       bundled JDK
+///   mc-test/calcite/             Calcite server dir (calcite\calcite.exe, world, logs, …)
+///   mc-test/velocity/            Velocity dir (velocity.jar, plugins, …)
+///   mc-test/calcite.log          captured Calcite output
+///   playit/bin/playitd.exe       Playit.gg daemon
+/// ```
+#[derive(Clone, Debug)]
+pub struct ImportLayout {
+    pub source_root: PathBuf,
+}
+
+impl ImportLayout {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self {
+            source_root: root.into(),
+        }
+    }
+
+    pub fn jdk_dir(&self) -> PathBuf {
+        self.source_root.join("jdk25")
+    }
+
+    pub fn mc_dir(&self) -> PathBuf {
+        self.source_root.join("mc-test")
+    }
+
+    pub fn calcite_dir(&self) -> PathBuf {
+        self.mc_dir().join("calcite")
+    }
+
+    pub fn velocity_dir(&self) -> PathBuf {
+        self.mc_dir().join("velocity")
+    }
+
+    /// `playit/bin/playitd.exe`, or a flat `playit/playitd.exe`.
+    pub fn playitd_exe(&self) -> Option<PathBuf> {
+        let nested = self.source_root.join("playit").join("bin").join("playitd.exe");
+        if nested.is_file() {
+            return Some(nested);
+        }
+        let flat = self.source_root.join("playit").join("playitd.exe");
+        flat.is_file().then_some(flat)
+    }
+
+    /// A source folder is recognised when it has the Calcite dir and at least
+    /// one runnable piece (the executable, or the Velocity jar plus a JDK).
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.source_root.is_dir() {
+            return Err(format!(
+                "Folder not found: {}",
+                self.source_root.display()
+            ));
+        }
+        if !self.calcite_dir().is_dir() {
+            return Err(format!(
+                "No mc-test\\calcite folder in {}. Point at a folder set up like D:\\Movies\\calcite.",
+                self.source_root.display()
+            ));
+        }
+        if !self.velocity_dir().is_dir() {
+            return Err(format!(
+                "No mc-test\\velocity folder in {}.",
+                self.source_root.display()
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Copy an existing Calcite bench into the app's own bench folder, so the app
+/// can run it without downloading everything again.
+///
+/// Everything is copied (not moved) so the source folder stays intact. Files
+/// already present in the destination are overwritten so a re-import refreshes
+/// the bench. The bench's `calcite.exe` is placed at the top of `calcite/`
+/// regardless of whether the source nested it under `calcite/calcite/`.
+pub fn import_bench(
+    layout: &BenchLayout,
+    source: &ImportLayout,
+    on_progress: &mut dyn FnMut(SetupProgress),
+) -> Result<(), String> {
+    source.validate()?;
+    fs::create_dir_all(layout.root()).map_err(|e| e.to_string())?;
+    fs::create_dir_all(layout.logs_dir()).map_err(|e| e.to_string())?;
+
+    // ---- JDK ----
+    if source.jdk_dir().is_dir() {
+        log_progress(on_progress, "JDK 25", "Copying bundled JDK…");
+        copy_dir_contents(&source.jdk_dir(), &layout.jdk_dir())?;
+    } else {
+        log_progress(on_progress, "JDK 25", "Not found in source; skipped");
+    }
+
+    // ---- Calcite ----
+    log_progress(on_progress, "Calcite", "Copying Calcite and its world…");
+    copy_dir_contents(&source.calcite_dir(), &layout.calcite_dir())?;
+    // The source nests the executable under `calcite\calcite\calcite.exe`.
+    // The bench wants `calcite\calcite.exe` next to `server.properties`.
+    let nested_exe = layout.calcite_dir().join("calcite").join("calcite.exe");
+    if nested_exe.is_file() && !layout.calcite_exe().is_file() {
+        // Move the whole nested dir's contents up, like setup_bench does.
+        if let Ok(entries) = fs::read_dir(layout.calcite_dir().join("calcite")) {
+            for entry in entries.flatten() {
+                let dest = layout.calcite_dir().join(entry.file_name());
+                if !dest.exists() {
+                    fs::rename(entry.path(), &dest)
+                        .or_else(|_| copy_recursive(&entry.path(), &dest))
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+        }
+    }
+
+    // ---- Velocity ----
+    log_progress(on_progress, "Velocity", "Copying Velocity and plugins…");
+    copy_dir_contents(&source.velocity_dir(), &layout.velocity_dir())?;
+
+    // ---- Playit.gg ----
+    if let Some(playitd) = source.playitd_exe() {
+        log_progress(on_progress, "Playit.gg", "Copying Playit.gg daemon…");
+        fs::create_dir_all(layout.playit_dir()).map_err(|e| e.to_string())?;
+        if !layout.has_playit() {
+            fs::copy(&playitd, layout.playitd_exe()).map_err(|e| e.to_string())?;
+        }
+    } else if !layout.has_playit() {
+        log_progress(on_progress, "Playit.gg", "Not found in source; skipped");
+    }
+
+    // ---- Captured Calcite log ----
+    let source_log = source.mc_dir().join("calcite.log");
+    if source_log.is_file() && !layout.calcite_log().exists() {
+        let _ = fs::copy(&source_log, layout.calcite_log());
+    }
+
+    // Fill in anything the source lacked, without re-downloading what is there.
+    fill_missing_configs(layout, on_progress)?;
+
+    log_progress(on_progress, "Done", "Imported from the existing folder.");
+    Ok(())
+}
+
+/// Write the configs a bench needs when they are missing after an import.
+fn fill_missing_configs(
+    layout: &BenchLayout,
+    on_progress: &mut dyn FnMut(SetupProgress),
+) -> Result<(), String> {
+    // Shared secret: write forwarding.secret if absent.
+    let secret = if layout.velocity_secret_file().is_file() {
+        fs::read_to_string(layout.velocity_secret_file())
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default()
+    } else {
+        let secret = random_secret();
+        fs::create_dir_all(layout.velocity_dir()).map_err(|e| e.to_string())?;
+        fs::write(layout.velocity_secret_file(), &secret).map_err(|e| e.to_string())?;
+        secret
+    };
+    if !layout.velocity_toml().is_file() {
+        fs::create_dir_all(layout.velocity_dir()).map_err(|e| e.to_string())?;
+        let toml = default_velocity_toml();
+        fs::write(layout.velocity_toml(), toml).map_err(|e| e.to_string())?;
+    }
+    if !layout.server_properties().is_file() {
+        fs::create_dir_all(layout.calcite_dir()).map_err(|e| e.to_string())?;
+        default_server_properties()
+            .save(&layout.server_properties())
+            .map_err(|e| e.to_string())?;
+    }
+    if !layout.calcite_properties().is_file() {
+        let props = format!("velocity-forwarding=true\nvelocity-secret={secret}\n");
+        fs::write(layout.calcite_properties(), props).map_err(|e| e.to_string())?;
+    }
+    if !layout.eula_file().is_file() {
+        fs::write(layout.eula_file(), "eula=true\n").map_err(|e| e.to_string())?;
+    }
+    let _ = on_progress;
+    Ok(())
+}
+
+fn default_velocity_toml() -> &'static str {
+    concat!(
+        "config-version = \"2.9\"\n",
+        "bind = \"0.0.0.0:25565\"\n",
+        "online-mode = false\n",
+        "player-info-forwarding-mode = \"modern\"\n",
+        "forwarding-secret-file = \"forwarding.secret\"\n",
+        "\n",
+        "[servers]\n",
+        "lobby = \"127.0.0.1:25566\"\n",
+        "try = [\"lobby\"]\n",
+        "\n",
+        "[forced-hosts]\n",
+    )
+}
+
+/// Recursively copy the contents of `source` into `destination`, overwriting
+/// existing files.
+fn copy_dir_contents(source: &Path, destination: &Path) -> Result<(), String> {
+    fs::create_dir_all(destination).map_err(|e| e.to_string())?;
+    for entry in fs::read_dir(source).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        copy_entry(&entry.path(), &destination.join(entry.file_name()))?;
+    }
+    Ok(())
+}
+
+fn copy_entry(source: &Path, destination: &Path) -> Result<(), String> {
+    let meta = fs::symlink_metadata(source).map_err(|e| e.to_string())?;
+    if meta.is_dir() {
+        fs::create_dir_all(destination).map_err(|e| e.to_string())?;
+        for entry in fs::read_dir(source).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            copy_entry(&entry.path(), &destination.join(entry.file_name()))?;
+        }
+    } else {
+        let _ = fs::remove_file(destination);
+        fs::copy(source, destination).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Set the bench up from scratch or complete a partial installation.
+///
+/// Downloads are skipped when the target already exists, so this is safe to
+/// call again after a failure or an update.
+pub fn setup_bench(
+    layout: &BenchLayout,
+    on_progress: &mut dyn FnMut(SetupProgress),
+) -> Result<(), String> {
+    fs::create_dir_all(layout.root()).map_err(|e| e.to_string())?;
+    fs::create_dir_all(layout.calcite_dir()).map_err(|e| e.to_string())?;
+    fs::create_dir_all(layout.velocity_plugins_dir()).map_err(|e| e.to_string())?;
+    fs::create_dir_all(layout.logs_dir()).map_err(|e| e.to_string())?;
+    fs::create_dir_all(layout.downloads_dir()).map_err(|e| e.to_string())?;
+
+    // ---- Calcite ----
+    if !layout.calcite_exe().is_file() {
+        log_progress(on_progress, "Calcite", "Downloading calcite-windows-x64.zip…");
+        let archive = layout.downloads_dir().join("calcite-windows-x64.zip");
+        download_file(CALCITE_URL, &archive)?;
+        log_progress(on_progress, "Calcite", "Extracting…");
+        extract_zip(&archive, &layout.calcite_dir())?;
+        // The archive holds the executable inside a nested `calcite/` folder;
+        // flatten it when it landed one level down.
+        let nested = layout.calcite_dir().join("calcite").join("calcite.exe");
+        if nested.is_file() && !layout.calcite_exe().is_file() {
+            for entry in fs::read_dir(layout.calcite_dir().join("calcite"))
+                .map_err(|e| e.to_string())?
+                .flatten()
+            {
+                let dest = layout.calcite_dir().join(entry.file_name());
+                if !dest.exists() {
+                    fs::rename(entry.path(), &dest)
+                        .or_else(|_| copy_recursive(&entry.path(), &dest))
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+        }
+        let _ = fs::remove_file(&archive);
+    } else {
+        log_progress(on_progress, "Calcite", "Already installed");
+    }
+
+    // ---- Velocity ----
+    if !layout.velocity_jar().is_file() {
+        log_progress(on_progress, "Velocity", "Resolving latest build…");
+        let (url, version) = resolve_velocity_download()?;
+        log_progress(on_progress, "Velocity", format!("Downloading Velocity {version}…"));
+        let tmp = layout.downloads_dir().join("velocity.jar.tmp");
+        download_file(&url, &tmp)?;
+        fs::rename(&tmp, layout.velocity_jar()).map_err(|e| e.to_string())?;
+    } else {
+        log_progress(on_progress, "Velocity", "Already installed");
+    }
+
+    // ---- Geyser & Floodgate ----
+    let geyser = layout.velocity_plugins_dir().join("Geyser-Velocity.jar");
+    if !geyser.is_file() {
+        log_progress(on_progress, "Geyser", "Downloading Geyser-Velocity.jar…");
+        download_file(GEYSER_URL, &geyser)?;
+    } else {
+        log_progress(on_progress, "Geyser", "Already installed");
+    }
+    let floodgate = layout.velocity_plugins_dir().join("Floodgate-Velocity.jar");
+    if !floodgate.is_file() {
+        log_progress(on_progress, "Floodgate", "Downloading Floodgate-Velocity.jar…");
+        download_file(FLOODGATE_URL, &floodgate)?;
+    } else {
+        log_progress(on_progress, "Floodgate", "Already installed");
+    }
+
+    // ---- Playit.gg daemon ----
+    if !layout.has_playit() {
+        log_progress(on_progress, "Playit.gg", "Downloading playitd.exe…");
+        fs::create_dir_all(layout.playit_dir()).map_err(|e| e.to_string())?;
+        download_file(PLAYITD_URL, &layout.playitd_exe())?;
+    } else {
+        log_progress(on_progress, "Playit.gg", "Already installed");
+    }
+
+    // ---- Shared secret ----
+    let secret = if layout.velocity_secret_file().is_file() {
+        fs::read_to_string(layout.velocity_secret_file())
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default()
+    } else {
+        let secret = random_secret();
+        fs::write(layout.velocity_secret_file(), &secret).map_err(|e| e.to_string())?;
+        secret
+    };
+
+    // ---- velocity.toml ----
+    if !layout.velocity_toml().is_file() {
+        let toml = concat!(
+            "config-version = \"2.9\"\n",
+            "bind = \"0.0.0.0:25565\"\n",
+            "online-mode = false\n",
+            "player-info-forwarding-mode = \"modern\"\n",
+            "forwarding-secret-file = \"forwarding.secret\"\n",
+            "\n",
+            "[servers]\n",
+            "lobby = \"127.0.0.1:25566\"\n",
+            "try = [\"lobby\"]\n",
+            "\n",
+            "[forced-hosts]\n",
+        );
+        fs::write(layout.velocity_toml(), toml).map_err(|e| e.to_string())?;
+    }
+
+    // ---- server.properties ----
+    if !layout.server_properties().is_file() {
+        let props = default_server_properties();
+        props.save(&layout.server_properties()).map_err(|e| e.to_string())?;
+    }
+
+    // ---- calcite.properties ----
+    if !layout.calcite_properties().is_file() {
+        let props = format!("velocity-forwarding=true\nvelocity-secret={secret}\n");
+        fs::write(layout.calcite_properties(), props).map_err(|e| e.to_string())?;
+    }
+
+    // ---- eula.txt ----
+    if !layout.eula_file().is_file() {
+        fs::write(layout.eula_file(), "eula=true\n").map_err(|e| e.to_string())?;
+    }
+
+    log_progress(on_progress, "Done", "Bench is ready.");
+    Ok(())
+}
+
+fn random_secret() -> String {
+    // 24 hex characters, like the setup script's 12 random bytes.
+    let mut secret = String::with_capacity(24);
+    if let Ok(mut file) = fs::File::open("/dev/urandom") {
+        let mut bytes = [0u8; 12];
+        if file.read_exact(&mut bytes).is_ok() {
+            for byte in bytes {
+                secret.push_str(&format!("{byte:02x}"));
+            }
+            return secret;
+        }
+    }
+    // Fallback: time-seeded pseudo-random bytes.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x5eed);
+    let mut state = nanos | 1;
+    for _ in 0..12 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        secret.push_str(&format!("{:02x}", (state & 0xff) as u8));
+    }
+    secret
+}
+
+/// A minimal `server.properties` matching the bench template for a
+/// ready-to-run Calcite server.
+pub fn default_server_properties() -> Properties {
+    let mut props = Properties::default();
+    props.set("difficulty", "normal");
+    props.set("gamemode", "survival");
+    props.set("hardcore", "false");
+    props.set("level-name", "world");
+    props.set("level-seed", "");
+    props.set("max-players", "20");
+    props.set("motd", "Calcite server");
+    props.set("online-mode", "false");
+    props.set("server-ip", "127.0.0.1");
+    props.set("server-port", "25566");
+    props.set("simulation-distance", "10");
+    props.set("view-distance", "10");
+    props.set("spawn-protection", "16");
+    props.set("enforce-whitelist", "false");
+    props.set("enforce-secure-profile", "true");
+    props.set("white-list", "false");
+    props.set("enable-status", "true");
+    props.set("pause-when-empty-seconds", "60");
+    props
+}
+
+fn copy_recursive(source: &Path, destination: &Path) -> io::Result<()> {
+    if source.is_dir() {
+        fs::create_dir_all(destination)?;
+        for entry in fs::read_dir(source)? {
+            let entry = entry?;
+            copy_recursive(&entry.path(), &destination.join(entry.file_name()))?;
+        }
+    } else {
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::copy(source, destination)?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Running the bench
+// ---------------------------------------------------------------------------
+
+/// A running Calcite + Velocity pair.
+pub struct RunningBench {
+    calcite: Child,
+    velocity: Child,
+    started: Instant,
+}
+
+impl RunningBench {
+    /// Start Calcite, wait for it to begin listening, then start Velocity.
+    pub fn start(layout: &BenchLayout) -> Result<Self, String> {
+        if !layout.is_ready() {
+            return Err(
+                "The bench is not set up yet. Finish setup before starting the server.".to_string(),
+            );
+        }
+        let java = layout
+            .find_java()
+            .ok_or_else(|| "java.exe was not found in the bundled JDK.".to_string())?;
+
+        // Calcite: stdout and stderr are appended to the bench log.
+        let calcite_out = open_log(&layout.calcite_log())?;
+        let calcite_err = calcite_out.try_clone().map_err(|e| e.to_string())?;
+        let mut calcite = Command::new(layout.calcite_exe())
+            .current_dir(layout.calcite_dir())
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(calcite_out))
+            .stderr(Stdio::from(calcite_err))
+            .spawn()
+            .map_err(|e| format!("Couldn't start Calcite: {e}"))?;
+
+        // Wait for Calcite to open its port before starting Velocity. If it
+        // never comes up, stop what we started and report the log to check.
+        if !wait_for_port("127.0.0.1", 25566, Duration::from_secs(30)) {
+            let _ = kill_tree(&mut calcite);
+            return Err(format!(
+                "Calcite did not start listening on 127.0.0.1:25566. See {}",
+                layout.calcite_log().display()
+            ));
+        }
+
+        let velocity_out = open_log(&layout.velocity_log())?;
+        let velocity_err = velocity_out.try_clone().map_err(|e| e.to_string())?;
+        let velocity = Command::new(&java)
+            .arg("-Xms512M")
+            .arg("-Xmx1G")
+            .arg("-jar")
+            .arg("velocity.jar")
+            .current_dir(layout.velocity_dir())
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(velocity_out))
+            .stderr(Stdio::from(velocity_err))
+            .spawn()
+            .map_err(|e| format!("Couldn't start Velocity: {e}"))?;
+
+        Ok(Self {
+            calcite,
+            velocity,
+            started: Instant::now(),
+        })
+    }
+
+    pub fn uptime(&self) -> Duration {
+        self.started.elapsed()
+    }
+
+    pub fn is_running(&mut self) -> bool {
+        let calcite = matches!(self.calcite.try_wait(), Ok(None));
+        let velocity = matches!(self.velocity.try_wait(), Ok(None));
+        calcite && velocity
+    }
+
+    /// Stop both processes and their children.
+    pub fn stop(&mut self) -> Result<(), String> {
+        let calcite = kill_tree(&mut self.calcite);
+        let velocity = kill_tree(&mut self.velocity);
+        calcite.and(velocity)
+    }
+}
+
+impl Drop for RunningBench {
+    fn drop(&mut self) {
+        let _ = self.stop();
+    }
+}
+
+/// A running Playit.gg tunnel daemon.
+pub struct RunningPlayit {
+    child: Child,
+}
+
+impl RunningPlayit {
+    /// Start `playitd.exe` against the claimed secret file, writing its log to
+    /// the bench logs folder. The daemon creates the tunnel mapping for the
+    /// server's port (`25565` by default in a Playit-managed agent).
+    pub fn start(layout: &BenchLayout) -> Result<Self, String> {
+        if !layout.has_playit() {
+            return Err(format!(
+                "playitd.exe was not found in {}. Run setup first.",
+                layout.playit_dir().display()
+            ));
+        }
+        let secret = BenchLayout::playit_secret_path();
+        if !secret.is_file() {
+            return Err(format!(
+                "No Playit.gg secret found at {}. Claim the agent first (run playitd once, or use the Playit app) and try again.",
+                secret.display()
+            ));
+        }
+        if let Some(parent) = layout.playit_log().parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+
+        let mut command = Command::new(layout.playitd_exe());
+        command
+            .arg("--secret-path")
+            .arg(&secret)
+            .arg("--log-path")
+            .arg(layout.playit_log())
+            .current_dir(layout.playit_dir())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        let child = command
+            .spawn()
+            .map_err(|e| format!("Couldn't start playitd.exe: {e}"))?;
+        Ok(Self { child })
+    }
+
+    pub fn is_running(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    pub fn stop(&mut self) -> Result<(), String> {
+        kill_tree(&mut self.child)
+    }
+}
+
+impl Drop for RunningPlayit {
+    fn drop(&mut self) {
+        let _ = self.stop();
+    }
+}
+
+fn open_log(path: &Path) -> Result<fs::File, String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|e| format!("Couldn't open {}: {e}", path.display()))
+}
+
+fn kill_tree(child: &mut Child) -> Result<(), String> {
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return Ok(());
+    }
+    #[cfg(windows)]
+    {
+        let status = Command::new("taskkill")
+            .arg("/PID")
+            .arg(child.id().to_string())
+            .arg("/T")
+            .arg("/F")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|e| format!("taskkill failed: {e}"))?;
+        if !status.success() && matches!(child.try_wait(), Ok(None)) {
+            let _ = child.kill();
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+    Ok(())
+}
+
+/// Block until host:port accepts a TCP connection, or the timeout expires.
+fn wait_for_port(host: &str, port: u16, timeout: Duration) -> bool {
+    let Some(addr) = (host, port)
+        .to_socket_addrs()
+        .ok()
+        .and_then(|mut addrs| addrs.next())
+    else {
+        return false;
+    };
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_ok() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Logs and players
+// ---------------------------------------------------------------------------
+
+/// Read the tail of a text file without loading a large log into memory.
+pub fn read_tail(path: &Path, max_bytes: u64) -> io::Result<String> {
+    let mut file = fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    let start = len.saturating_sub(max_bytes);
+    file.seek(SeekFrom::Start(start))?;
+    let mut buf = Vec::with_capacity((len - start) as usize);
+    file.read_to_end(&mut buf)?;
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    if start > 0 {
+        let text = match text.find('\n') {
+            Some(ix) => text[ix + 1..].to_string(),
+            None => text,
+        };
+        Ok(text)
+    } else {
+        Ok(text)
+    }
+}
+
+/// The console's source: Calcite's own latest.log when present, else the
+/// stdout log captured by the app.
+pub fn console_log_path(layout: &BenchLayout) -> PathBuf {
+    let latest = layout.latest_log();
+    if latest.is_file() {
+        latest
+    } else {
+        layout.calcite_log()
+    }
+}
+
+/// One player as recorded in `usercache.json`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CachedPlayer {
+    pub name: String,
+    pub uuid: String,
+}
+
+pub fn parse_usercache(text: &str) -> Vec<CachedPlayer> {
+    let mut players = Vec::new();
+    let mut object = String::new();
+    let mut in_object = false;
+    for ch in text.chars() {
+        match ch {
+            '{' => {
+                in_object = true;
+                object.clear();
+            }
+            '}' => {
+                if in_object {
+                    if let (Some(uuid), Some(name)) =
+                        (scan_json_string(&object, "uuid"), scan_json_string(&object, "name"))
+                    {
+                        players.push(CachedPlayer { name, uuid });
+                    }
+                }
+                in_object = false;
+            }
+            _ => {
+                if in_object {
+                    object.push(ch);
+                }
+            }
+        }
+    }
+    players
+}
+
+fn scan_json_string(object: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let start = object.find(&needle)? + needle.len();
+    let rest = &object[start..];
+    let colon = rest.find(':')?;
+    let rest = rest[colon + 1..].trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}
+
+/// Players currently online, parsed from the recent log: the latest
+/// `logged in` / `left the game` / `lost connection` lines per player.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OnlinePlayer {
+    pub name: String,
+}
+
+pub fn parse_online_players(log: &str) -> Vec<OnlinePlayer> {
+    let mut online: BTreeMap<String, bool> = BTreeMap::new();
+    for line in log.lines() {
+        if let Some(name) = player_joined(line) {
+            online.insert(name, true);
+        } else if let Some(name) = player_left(line) {
+            online.insert(name, false);
+        }
+    }
+    online
+        .into_iter()
+        .filter_map(|(name, is_online)| is_online.then_some(OnlinePlayer { name }))
+        .collect()
+}
+
+fn player_joined(line: &str) -> Option<String> {
+    let rest = line.split("UUID of player ").nth(1)?;
+    let name = rest.split_whitespace().next()?;
+    Some(name.to_string())
+}
+
+fn player_left(line: &str) -> Option<String> {
+    if let Some(rest) = line.split(" lost connection: ").next() {
+        if line.contains(" lost connection: ") {
+            let name = rest.trim().rsplit(' ').next()?;
+            if !name.is_empty() {
+                return Some(name.to_string());
+            }
+        }
+    }
+    if let Some(rest) = line.split("System chat: ").nth(1) {
+        if let Some(name) = rest.strip_suffix(" left the game") {
+            return Some(name.to_string());
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn properties_round_trip() {
+        let mut props = Properties::parse("# comment\nmotd=Hello\nserver-port=25566\n\n");
+        assert_eq!(props.get("motd"), Some("Hello"));
+        props.set("motd", "Hi");
+        props.set("difficulty", "normal");
+        let rendered = props.render();
+        assert!(rendered.contains("motd=Hi\n"));
+        assert!(rendered.contains("difficulty=normal\n"));
+        assert!(!rendered.contains("# comment"));
+    }
+
+    #[test]
+    fn velocity_parse_reads_servers_table() {
+        let text = "bind = \"0.0.0.0:25565\"\nonline-mode = false\n[servers]\nlobby = \"127.0.0.1:25566\"\n";
+        let config = VelocityConfig::parse(text);
+        assert_eq!(config.bind(), Some("0.0.0.0:25565"));
+        assert_eq!(config.online_mode(), Some(false));
+        assert_eq!(config.server("lobby"), Some("127.0.0.1:25566"));
+    }
+
+    #[test]
+    fn velocity_rewrite_bind_preserves_other_lines() {
+        let text = "config-version = \"2.9\"\nbind = \"0.0.0.0:25565\"\n[servers]\nlobby = \"127.0.0.1:25566\"\n";
+        let out = VelocityConfig::with_bind(text, "0.0.0.0:25567");
+        assert!(out.contains("bind = \"0.0.0.0:25567\""));
+        assert!(out.contains("lobby = \"127.0.0.1:25566\""));
+        assert!(out.contains("config-version = \"2.9\""));
+    }
+
+    #[test]
+    fn usercache_parses_players() {
+        let text = r#"[{"uuid":"05f40cc1-d096-3632-9f8a-cc5a17e68782","name":"EHWe","expiresOn":"2027-01-14 00:13:06 +0530"},{"uuid":"7ad5db17-282a-3b5c-9ea6-f178da3ca33b","name":"GRN17","expiresOn":"2027-01-13 23:53:24 +0530"}]"#;
+        let players = parse_usercache(text);
+        assert_eq!(players.len(), 2);
+        assert_eq!(players[0].name, "EHWe");
+        assert_eq!(players[1].uuid, "7ad5db17-282a-3b5c-9ea6-f178da3ca33b");
+    }
+
+    #[test]
+    fn online_players_are_tracked_from_log() {
+        let log = "\n[00:01] [Server thread/INFO]: UUID of player GRN17 is 7ad5\n[00:01] [Server thread/INFO]: System chat: GRN17 joined the game\n[00:02] [Server thread/INFO]: UUID of player EHWe is 05f4\n[00:03] [Server thread/INFO]: EHWe lost connection: Disconnected\n";
+        let players = parse_online_players(log);
+        assert_eq!(players, vec![OnlinePlayer { name: "GRN17".into() }]);
+    }
+
+    #[test]
+    fn readiness_reports_missing_components() {
+        let layout = BenchLayout::new(std::env::temp_dir().join("calcite-control-test-missing"));
+        let components = layout.readiness();
+        assert!(components.iter().all(|c| !c.present));
+        assert!(components.iter().any(|c| c.name == "Playit.gg"));
+    }
+
+    #[test]
+    fn import_bench_copies_an_existing_folder() {
+        let root = std::env::temp_dir().join(format!(
+            "calcite-control-import-src-{}",
+            std::process::id()
+        ));
+        let bench = std::env::temp_dir().join(format!(
+            "calcite-control-import-dst-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&bench);
+
+        // Lay out a source like D:\Movies\calcite.
+        fs::create_dir_all(root.join("jdk25/bin")).unwrap();
+        fs::write(root.join("jdk25/bin/java.exe"), b"java").unwrap();
+        fs::create_dir_all(root.join("mc-test/calcite/calcite")).unwrap();
+        fs::write(root.join("mc-test/calcite/calcite/calcite.exe"), b"exe").unwrap();
+        fs::write(root.join("mc-test/calcite/server.properties"), b"motd=Hi\n").unwrap();
+        fs::create_dir_all(root.join("mc-test/velocity/plugins")).unwrap();
+        fs::write(root.join("mc-test/velocity/velocity.jar"), b"jar").unwrap();
+        fs::write(root.join("mc-test/velocity/forwarding.secret"), b"abc123").unwrap();
+        fs::write(root.join("mc-test/velocity/velocity.toml"), b"bind = \"0.0.0.0:25565\"\n").unwrap();
+        fs::create_dir_all(root.join("playit/bin")).unwrap();
+        fs::write(root.join("playit/bin/playitd.exe"), b"playit").unwrap();
+
+        let layout = BenchLayout::new(&bench);
+        let source = ImportLayout::new(&root);
+        source.validate().unwrap();
+        let mut steps = Vec::new();
+        import_bench(&layout, &source, &mut |p| steps.push(p.step)).unwrap();
+
+        assert!(layout.calcite_exe().is_file(), "calcite.exe is flattened into calcite/");
+        assert!(layout.velocity_jar().is_file());
+        assert!(layout.find_java().is_some());
+        assert!(layout.has_playit());
+        assert_eq!(
+            fs::read_to_string(layout.server_properties()).unwrap(),
+            "motd=Hi\n"
+        );
+        // The source's secret pair is kept: calcite.properties must use it.
+        assert!(fs::read_to_string(layout.calcite_properties())
+            .unwrap()
+            .contains("velocity-secret=abc123"));
+        assert!(layout.eula_file().is_file());
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&bench);
+    }
+
+    #[test]
+    fn import_layout_rejects_a_non_bench_folder() {
+        let source = ImportLayout::new(std::env::temp_dir());
+        assert!(source.validate().is_err());
+    }
+
+    #[test]
+    fn playit_paths_follow_the_layout() {
+        let layout = BenchLayout::new("C:/bench");
+        assert_eq!(layout.playitd_exe(), PathBuf::from("C:/bench/playit/playitd.exe"));
+        assert_eq!(layout.playit_log(), PathBuf::from("C:/bench/logs/playit.log"));
+        assert!(!layout.has_playit());
+    }
+
+    #[test]
+    fn playit_secret_path_uses_app_data() {
+        let path = BenchLayout::playit_secret_path();
+        assert!(path.ends_with(Path::new("playit_gg").join("playit.toml")));
+    }
+
+    #[test]
+    fn velocity_project_json_picks_first_group_and_version() {
+        let json = r#"{"project":{"id":"velocity","name":"Velocity"},"versions":{"4.0.0":["4.4.1","4.4.0"],"3.0.0":["3.5.1"]}}"#;
+        let (group, version) = first_velocity_version(json).unwrap();
+        assert_eq!(group, "4.0.0");
+        assert_eq!(version, "4.4.1");
+    }
+
+    #[test]
+    fn builds_json_picks_first_build_id() {
+        let json = r#"[{"id":42,"channel":"STABLE","downloads":{}},{"id":41}]"#;
+        assert_eq!(find_build_number(json), Some(42));
+    }
+
+    #[test]
+    fn build_meta_extracts_server_default_url() {
+        let meta = r#"{"id":42,"downloads":{"server:default":{"name":"velocity","url":"https://fill.example/velocity.jar"}}}"#;
+        assert_eq!(
+            find_download_url(meta).as_deref(),
+            Some("https://fill.example/velocity.jar")
+        );
+    }
+}
