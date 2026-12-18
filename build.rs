@@ -1,10 +1,30 @@
 use std::env;
 use std::fs;
 use std::path::PathBuf;
+use std::process::Command;
 
 fn main() {
     println!("cargo::rerun-if-changed=build.rs");
     println!("cargo::rerun-if-changed=assets/app.ico");
+    println!("cargo::rerun-if-env-changed=APP_BUILD_VERSION");
+    println!("cargo::rerun-if-env-changed=APP_BUILD_SHA");
+    println!("cargo::rerun-if-env-changed=APP_BUILD_TIME");
+
+    let version = env::var("APP_BUILD_VERSION")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| env::var("CARGO_PKG_VERSION").ok())
+        .unwrap_or_else(|| "0.1.0".to_string());
+    let commit = env::var("APP_BUILD_SHA")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(git_short_sha)
+        .unwrap_or_else(|| "dev".to_string());
+    let build_time = env::var("APP_BUILD_TIME").unwrap_or_default();
+
+    println!("cargo::rustc-env=CALCITE_APP_VERSION={}", version.trim());
+    println!("cargo::rustc-env=CALCITE_APP_COMMIT={}", commit.trim());
+    println!("cargo::rustc-env=CALCITE_APP_BUILD_TIME={}", build_time.trim());
 
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
@@ -24,6 +44,19 @@ fn main() {
     let res_path = out_dir.join("calcite-icon.res");
     fs::write(&res_path, res).expect("write calcite-icon.res");
     println!("cargo::rustc-link-arg-bins={}", res_path.display());
+}
+
+fn git_short_sha() -> Option<String> {
+    let out = Command::new("git")
+        .args(["rev-parse", "--short=7", "HEAD"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(out.stdout).ok()?;
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
 /// Build a standard Win32 `.res` resource file containing `RT_ICON` (type 3)

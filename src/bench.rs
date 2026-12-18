@@ -4,19 +4,28 @@
 //! owns the running bench handle and the background lifecycle workers, and
 //! derives the cheap UI snapshots the view polls once a second.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
+use crate::app_prefs::AppPrefs;
+use crate::app_update::{self, AppReleaseInfo};
 use crate::backend::{
     self, BackupEntry, BenchComponent, BenchLayout, CachedPlayer, CalciteArchVariant,
     CalciteInstallMeta, CalciteReleaseLine, CalciteReleaseSummary, CalciteUpdateOutcome,
     OnlinePlayer, PlayitSecretSource, Properties, RunningBench, RunningPlayit, VelocityConfig,
     WorldDetails,
 };
-use crate::metrics::{MetricsHistory, MetricsSampler, SysMetrics};
+use crate::component_updates::{
+    self, ComponentKind, ComponentReleaseInfo, InstalledComponentMeta,
+};
+use crate::instances::{InstanceEntry, InstanceRegistry};
+use crate::metrics::{
+    MetricsHistory, MetricsSampler, ServerDiagnostics, SysMetrics, parse_server_diagnostics,
+};
 use crate::playit_ipc::{ClientRequest, PlayitLifecycle, PlayitSnapshot};
 
 /// Player-management commands sent to Calcite's console.
@@ -80,6 +89,13 @@ pub enum LifecycleMessage {
             String,
         >,
     },
+    ComponentCheckDone(BTreeMap<ComponentKind, Result<ComponentReleaseInfo, String>>),
+    ComponentUpdateDone {
+        kind: ComponentKind,
+        result: Result<InstalledComponentMeta, String>,
+    },
+    AppUpdateCheckDone(Result<AppReleaseInfo, String>),
+    AppUpdateInstallDone(Result<PathBuf, String>),
 }
 
 /// State of the Playit.gg tunnel daemon.
@@ -200,6 +216,20 @@ pub struct BenchState {
     pub calcite_update_detail: String,
     pub last_update_backup: Option<String>,
     pub pending_update_dialog: bool,
+    pub prefs: AppPrefs,
+    pub registry: InstanceRegistry,
+    pub diagnostics: ServerDiagnostics,
+    pub component_meta: BTreeMap<ComponentKind, InstalledComponentMeta>,
+    pub component_latest: BTreeMap<ComponentKind, ComponentReleaseInfo>,
+    pub component_errors: BTreeMap<ComponentKind, String>,
+    pub components_checking: bool,
+    pub component_updating: Option<ComponentKind>,
+    pub app_release: Option<AppReleaseInfo>,
+    pub app_update_checking: bool,
+    pub app_update_error: Option<String>,
+    pub app_updating: bool,
+    pub app_update_ready_to_exit: bool,
+    pub tunnel_auto_note: Option<String>,
     config_reload_pending: bool,
     /// When the current run started (for the uptime metric).
     pub started_at: Option<std::time::Instant>,
@@ -254,10 +284,17 @@ pub struct BenchState {
 impl BenchState {
     pub fn new(layout: BenchLayout) -> Self {
         let (sender, messages) = mpsc::channel();
-        let bench_root = layout.root().to_path_buf();
-        let proxy_stack_enabled = backend::load_proxy_stack_enabled(&layout);
+        let prefs = AppPrefs::load();
+        let registry = InstanceRegistry::load_or_migrate();
+        let active_layout = registry
+            .active()
+            .map(|e| e.layout())
+            .unwrap_or_else(|| layout.clone());
+        let bench_root = active_layout.root().to_path_buf();
+        let proxy_stack_enabled = backend::load_proxy_stack_enabled(&active_layout);
+        let component_meta = component_updates::load_component_meta(&active_layout);
         let mut state = Self {
-            layout,
+            layout: active_layout,
             phase: Phase::NeedsSetup,
             error: None,
             setup_step: String::new(),
@@ -287,6 +324,20 @@ impl BenchState {
             calcite_update_detail: String::new(),
             last_update_backup: None,
             pending_update_dialog: false,
+            prefs,
+            registry,
+            diagnostics: ServerDiagnostics::default(),
+            component_meta,
+            component_latest: BTreeMap::new(),
+            component_errors: BTreeMap::new(),
+            components_checking: false,
+            component_updating: None,
+            app_release: None,
+            app_update_checking: false,
+            app_update_error: None,
+            app_updating: false,
+            app_update_ready_to_exit: false,
+            tunnel_auto_note: None,
             config_reload_pending: false,
             started_at: None,
             world_bytes: 0,
@@ -511,6 +562,7 @@ impl BenchState {
             return;
         };
         if text.len() != self.console.len() || text != self.console.as_ref() {
+            self.diagnostics = parse_server_diagnostics(&text);
             self.console = Arc::from(text);
             if self.console.len() > self.last_players_parse {
                 self.players_online = backend::parse_online_players(&self.console);
@@ -562,6 +614,7 @@ impl BenchState {
                             self.error = None;
                             self.started_at = Some(std::time::Instant::now());
                             self.metrics.set_pids(Some(calcite_pid), velocity_pid);
+                            self.maybe_auto_start_tunnel();
                         }
                         Err(message) => {
                             self.phase = Phase::Failed;
@@ -583,6 +636,9 @@ impl BenchState {
                             self.error = None;
                             self.started_at = None;
                             self.refresh_world();
+                            if self.prefs.auto_stop_tunnel && self.tunnel_phase.is_active() {
+                                self.stop_tunnel();
+                            }
                         }
                         Err(message) => {
                             self.phase = Phase::Failed;
@@ -598,6 +654,7 @@ impl BenchState {
                             self.error = None;
                             self.started_at = Some(std::time::Instant::now());
                             self.metrics.set_pids(Some(calcite_pid), velocity_pid);
+                            self.maybe_auto_start_tunnel();
                         }
                         Err(message) => {
                             self.phase = Phase::Failed;
@@ -676,6 +733,7 @@ impl BenchState {
                     match result {
                         Ok((new_layout, warning)) => {
                             self.layout = new_layout;
+                            self.registry.update_active_root(self.layout.root());
                             self.metrics.set_bench_root(self.layout.root());
                             self.last_log_stat = None;
                             self.last_playit_rev = 0;
@@ -868,9 +926,299 @@ impl BenchState {
                         }
                     }
                 }
+                LifecycleMessage::ComponentCheckDone(results) => {
+                    self.components_checking = false;
+                    self.component_errors.clear();
+                    for (kind, res) in results {
+                        match res {
+                            Ok(info) => {
+                                self.component_latest.insert(kind, info);
+                            }
+                            Err(err) => {
+                                self.component_errors.insert(kind, err);
+                            }
+                        }
+                    }
+                }
+                LifecycleMessage::ComponentUpdateDone { kind, result } => {
+                    self.component_updating = None;
+                    match result {
+                        Ok(meta) => {
+                            self.component_meta.insert(kind, meta);
+                            self.component_errors.remove(&kind);
+                            self.action_note = Some(format!("{} updated.", kind.label()));
+                            self.tunnel_phase = self.initial_tunnel_phase();
+                        }
+                        Err(err) => {
+                            self.component_errors.insert(kind, err.clone());
+                            self.action_error = Some(format!("{} update failed: {err}", kind.label()));
+                        }
+                    }
+                }
+                LifecycleMessage::AppUpdateCheckDone(result) => {
+                    self.app_update_checking = false;
+                    match result {
+                        Ok(info) => {
+                            self.app_update_error = None;
+                            self.app_release = Some(info);
+                        }
+                        Err(err) => {
+                            self.app_update_error = Some(err);
+                        }
+                    }
+                }
+                LifecycleMessage::AppUpdateInstallDone(result) => {
+                    self.app_updating = false;
+                    match result {
+                        Ok(_) => {
+                            self.app_update_ready_to_exit = true;
+                        }
+                        Err(err) => {
+                            self.app_update_error = Some(err);
+                        }
+                    }
+                }
             }
         }
         changed
+    }
+
+    pub fn maybe_auto_start_tunnel(&mut self) {
+        if !self.prefs.auto_start_tunnel || self.tunnel_phase.is_active() {
+            return;
+        }
+        if !self.layout.has_playit() {
+            return;
+        }
+        if !self.layout.resolve_playit_secret().is_configured() {
+            self.tunnel_auto_note = Some(
+                "Server started in LAN-only mode — claim Playit.gg in Tunnel tab to enable public access.".to_string(),
+            );
+            return;
+        }
+        self.tunnel_auto_note = None;
+        self.start_tunnel();
+    }
+
+    pub fn save_prefs(&mut self) {
+        let _ = self.prefs.save();
+    }
+
+    pub fn active_instance(&self) -> Option<&InstanceEntry> {
+        self.registry.active()
+    }
+
+    pub fn switch_instance(&mut self, id: &str) -> Result<(), String> {
+        if self.phase.is_running() || self.phase.is_busy() || self.moving || self.calcite_updating {
+            return Err("Stop the current server before switching instances.".to_string());
+        }
+        if self.registry.active_id == id {
+            return Ok(());
+        }
+        let Some(entry) = self.registry.instances.iter().find(|i| i.id == id).cloned() else {
+            return Err("Instance not found.".to_string());
+        };
+        if self.tunnel_phase.is_active() {
+            self.stop_tunnel();
+        }
+        self.registry.active_id = entry.id.clone();
+        let _ = self.registry.save();
+        let _ = BenchLayout::save_bench_root(&entry.root);
+
+        self.layout = entry.layout();
+        self.proxy_stack_enabled = backend::load_proxy_stack_enabled(&self.layout);
+        self.prefs.velocity_heap_mb = entry.velocity_heap_mb;
+        self.metrics.set_bench_root(self.layout.root());
+        self.component_meta = component_updates::load_component_meta(&self.layout);
+        self.console = Arc::<str>::from("");
+        self.players_online.clear();
+        self.diagnostics = ServerDiagnostics::default();
+        self.last_players_parse = 0;
+        self.last_log_stat = None;
+        self.error = None;
+        self.action_error = None;
+        self.action_note = None;
+        self.tunnel_auto_note = None;
+        self.refresh_static();
+        self.phase = if self.layout.is_ready_for_mode(self.proxy_stack_enabled) {
+            Phase::Stopped
+        } else {
+            Phase::NeedsSetup
+        };
+        self.tunnel_phase = self.initial_tunnel_phase();
+        self.config_reload_pending = true;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_instance(
+        &mut self,
+        name: String,
+        base_dir: Option<PathBuf>,
+        calcite_version: Option<String>,
+        proxy_enabled: bool,
+        seed: &str,
+        gamemode: &str,
+        difficulty: &str,
+    ) -> Result<InstanceEntry, String> {
+        if self.phase.is_running() || self.phase.is_busy() {
+            return Err("Stop the current server before creating and switching to a new instance.".to_string());
+        }
+        let heap = self.prefs.velocity_heap_mb;
+        let entry = self.registry.create_instance(
+            name,
+            base_dir,
+            calcite_version,
+            proxy_enabled,
+            seed,
+            gamemode,
+            difficulty,
+            heap,
+        )?;
+        self.layout = entry.layout();
+        self.proxy_stack_enabled = proxy_enabled;
+        self.metrics.set_bench_root(self.layout.root());
+        self.component_meta = component_updates::load_component_meta(&self.layout);
+        self.console = Arc::<str>::from("");
+        self.players_online.clear();
+        self.diagnostics = ServerDiagnostics::default();
+        self.last_players_parse = 0;
+        self.last_log_stat = None;
+        self.error = None;
+        self.refresh_static();
+        self.phase = Phase::NeedsSetup;
+        self.tunnel_phase = self.initial_tunnel_phase();
+        self.config_reload_pending = true;
+        Ok(entry)
+    }
+
+    pub fn delete_instance(&mut self, id: &str, delete_files: bool) -> Result<(), String> {
+        if self.registry.active_id == id && (self.phase.is_running() || self.phase.is_busy()) {
+            return Err("Stop this server before deleting it.".to_string());
+        }
+        let was_active = self.registry.active_id == id;
+        self.registry.remove_instance(id, delete_files)?;
+        if was_active {
+            if let Some(next_id) = self.registry.active().map(|e| e.id.clone()) {
+                let _ = self.switch_instance(&next_id);
+                // Force reload because active_id already switched.
+                if let Some(entry) = self.registry.active().cloned() {
+                    self.layout = entry.layout();
+                    self.proxy_stack_enabled = backend::load_proxy_stack_enabled(&self.layout);
+                    self.metrics.set_bench_root(self.layout.root());
+                    self.component_meta = component_updates::load_component_meta(&self.layout);
+                    self.refresh_static();
+                    self.phase = if self.layout.is_ready_for_mode(self.proxy_stack_enabled) {
+                        Phase::Stopped
+                    } else {
+                        Phase::NeedsSetup
+                    };
+                    self.tunnel_phase = self.initial_tunnel_phase();
+                    self.config_reload_pending = true;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn check_all_component_updates(&mut self) {
+        if self.components_checking {
+            return;
+        }
+        self.components_checking = true;
+        let layout = self.layout.clone();
+        let sender = self.sender.clone();
+        thread::spawn(move || {
+            let results = component_updates::check_all_components(&layout);
+            let _ = sender.send(LifecycleMessage::ComponentCheckDone(results));
+        });
+    }
+
+    pub fn update_component(&mut self, kind: ComponentKind) {
+        if self.component_updating.is_some() {
+            return;
+        }
+        let Some(release) = self.component_latest.get(&kind).cloned() else {
+            return;
+        };
+        if kind != ComponentKind::Playit && (self.phase.is_running() || self.phase.is_busy()) {
+            self.action_error = Some("Stop the server before updating proxy/plugin jars.".to_string());
+            return;
+        }
+        if kind == ComponentKind::Playit && self.tunnel_phase.is_active() {
+            self.action_error = Some("Stop the Playit.gg tunnel before updating playitd.exe.".to_string());
+            return;
+        }
+        self.component_updating = Some(kind);
+        self.action_error = None;
+        let layout = self.layout.clone();
+        let sender = self.sender.clone();
+        thread::spawn(move || {
+            let result = component_updates::install_component_update(&layout, &release);
+            let _ = sender.send(LifecycleMessage::ComponentUpdateDone { kind, result });
+        });
+    }
+
+    pub fn is_component_update_available(&self, kind: ComponentKind) -> bool {
+        match (self.component_meta.get(&kind), self.component_latest.get(&kind)) {
+            (Some(inst), Some(lat)) => inst.is_outdated_compared_to(lat),
+            _ => false,
+        }
+    }
+
+    pub fn is_app_update_available(&self) -> bool {
+        self.app_release
+            .as_ref()
+            .is_some_and(|r| r.is_newer_than_current())
+    }
+
+    pub fn total_update_count(&self) -> usize {
+        let mut count = 0usize;
+        if self.is_calcite_update_available() {
+            count += 1;
+        }
+        if self.is_app_update_available() {
+            count += 1;
+        }
+        for kind in ComponentKind::ALL {
+            if self.is_component_update_available(kind) {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    pub fn check_app_update(&mut self) {
+        if self.app_update_checking {
+            return;
+        }
+        self.app_update_checking = true;
+        self.app_update_error = None;
+        let sender = self.sender.clone();
+        thread::spawn(move || {
+            let result = app_update::fetch_latest_app_release();
+            let _ = sender.send(LifecycleMessage::AppUpdateCheckDone(result));
+        });
+    }
+
+    pub fn install_app_update(&mut self) {
+        if self.app_updating {
+            return;
+        }
+        let Some(release) = self.app_release.clone() else {
+            return;
+        };
+        if self.phase.is_running() || self.phase.is_busy() {
+            self.app_update_error = Some("Stop the server before installing the app update.".to_string());
+            return;
+        }
+        self.app_updating = true;
+        self.app_update_error = None;
+        let sender = self.sender.clone();
+        thread::spawn(move || {
+            let result = app_update::download_and_install_update(&release);
+            let _ = sender.send(LifecycleMessage::AppUpdateInstallDone(result));
+        });
     }
 
     pub fn is_calcite_update_available(&self) -> bool {
@@ -1035,10 +1383,11 @@ impl BenchState {
         self.phase = Phase::Starting;
         let layout = self.layout.clone();
         let proxy_enabled = self.proxy_stack_enabled;
+        let velocity_heap_mb = self.prefs.velocity_heap_mb;
         let sender = self.sender.clone();
         let bench = Arc::clone(&self.bench);
         thread::spawn(move || {
-            let result = match RunningBench::start_with_mode(&layout, proxy_enabled) {
+            let result = match RunningBench::start_with_options(&layout, proxy_enabled, velocity_heap_mb) {
                 Ok(running) => {
                     let pids = running.pids();
                     *bench.lock().expect("bench lock") = Some(running);
@@ -1080,6 +1429,7 @@ impl BenchState {
         self.phase = Phase::Starting;
         let layout = self.layout.clone();
         let proxy_enabled = self.proxy_stack_enabled;
+        let velocity_heap_mb = self.prefs.velocity_heap_mb;
         let sender = self.sender.clone();
         let bench = Arc::clone(&self.bench);
         thread::spawn(move || {
@@ -1089,7 +1439,7 @@ impl BenchState {
             }
             .map(|()| (0, None));
             if result.is_ok() {
-                result = match RunningBench::start_with_mode(&layout, proxy_enabled) {
+                result = match RunningBench::start_with_options(&layout, proxy_enabled, velocity_heap_mb) {
                     Ok(running) => {
                         let pids = running.pids();
                         *bench.lock().expect("bench lock") = Some(running);

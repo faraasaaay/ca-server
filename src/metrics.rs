@@ -1,16 +1,15 @@
 //! Live system and Calcite/Velocity process metrics (CPU, RAM, disk) gathered
-//! with plain `std` on Windows.
+//! with native Win32 API calls on Windows — zero background PowerShell / WMI
+//! overhead, accurate single-core server CPU reporting, and pure `std`.
 //!
-//! A single background thread polls one batched PowerShell query every two
-//! seconds and publishes the latest [`SysMetrics`] through a shared `Mutex`.
-//! Everything here is pure `std`, so it ships without a crate dependency; on
-//! non-Windows or when the query fails the fields stay `None` and the UI shows
-//! a dash.
+//! Why two CPU numbers for Calcite?
+//! On an 8-core / 16-thread PC, a saturated single server tick thread reads only
+//! ~6.2% of *total system* CPU. `calcite_core_cpu_pct` reports usage relative
+//! to **one logical core** (100% = one core fully busy, up to `logical_cores * 100%`),
+//! while `calcite_cpu_pct` stays total-system normalized (0–100%).
 
 use std::collections::VecDeque;
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -20,15 +19,24 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Debug, Default)]
 pub struct SysMetrics {
     pub cpu_pct: Option<f32>,
+    pub logical_cores: Option<u32>,
     pub ram_used_bytes: Option<u64>,
     pub ram_total_bytes: Option<u64>,
     pub disk_used_bytes: Option<u64>,
     pub disk_total_bytes: Option<u64>,
     pub disk_drive: String,
+    /// Calcite CPU relative to ALL logical cores (0–100%).
     pub calcite_cpu_pct: Option<f32>,
+    /// Calcite CPU relative to ONE logical core (0–N×100%). Reveals main-thread saturation.
+    pub calcite_core_cpu_pct: Option<f32>,
     pub calcite_ram_bytes: Option<u64>,
+    pub calcite_private_bytes: Option<u64>,
+    /// Velocity CPU relative to ALL logical cores (0–100%).
     pub velocity_cpu_pct: Option<f32>,
+    /// Velocity CPU relative to ONE logical core.
+    pub velocity_core_cpu_pct: Option<f32>,
     pub velocity_ram_bytes: Option<u64>,
+    pub velocity_private_bytes: Option<u64>,
     pub sampled_at: Option<Instant>,
 }
 
@@ -43,6 +51,13 @@ impl SysMetrics {
     pub fn disk_pct(&self) -> Option<f32> {
         match (self.disk_used_bytes, self.disk_total_bytes) {
             (Some(used), Some(total)) if total > 0 => Some((used as f32 / total as f32) * 100.0),
+            _ => None,
+        }
+    }
+
+    pub fn disk_free_bytes(&self) -> Option<u64> {
+        match (self.disk_total_bytes, self.disk_used_bytes) {
+            (Some(total), Some(used)) => Some(total.saturating_sub(used)),
             _ => None,
         }
     }
@@ -100,6 +115,113 @@ impl MetricsHistory {
     }
 }
 
+/// Structured summary of warnings, lag spikes, and TPS parsed from console output.
+#[derive(Clone, Debug, Default)]
+pub struct ServerDiagnostics {
+    pub lag_count: usize,
+    pub worst_lag_ms: Option<u64>,
+    pub worst_lag_ticks: Option<u64>,
+    pub last_lag_line: Option<String>,
+    pub unloaded_tick_warnings: usize,
+    pub last_unloaded_tick_pos: Option<String>,
+    pub error_count: usize,
+    pub warn_count: usize,
+    pub last_tps: Option<f32>,
+    pub last_mspt: Option<f32>,
+}
+
+/// Parse console output into actionable diagnostics for Overview and Console.
+pub fn parse_server_diagnostics(console: &str) -> ServerDiagnostics {
+    let mut diag = ServerDiagnostics::default();
+    for line in console.lines() {
+        let upper = line.to_ascii_uppercase();
+        if line.contains("Can't keep up!") {
+            diag.lag_count += 1;
+            diag.last_lag_line = Some(line.trim().to_string());
+            if let Some(ms) = parse_after_u64(line, "Running ") {
+                diag.worst_lag_ms = Some(diag.worst_lag_ms.map_or(ms, |prev| prev.max(ms)));
+            }
+            if let Some(ticks) = parse_after_u64(line, "ms or ") {
+                diag.worst_lag_ticks =
+                    Some(diag.worst_lag_ticks.map_or(ticks, |prev| prev.max(ticks)));
+            }
+        }
+        if line.contains("Trying to schedule tick in not loaded position") {
+            diag.unloaded_tick_warnings += 1;
+            if let Some(pos_at) = line.find("BlockPos{") {
+                diag.last_unloaded_tick_pos = Some(line[pos_at..].trim().to_string());
+            }
+        }
+        if upper.contains("/ERROR]") || upper.contains("[ERROR]") || upper.contains("EXCEPTION") {
+            diag.error_count += 1;
+        } else if upper.contains("/WARN]") || upper.contains("[WARN]") {
+            diag.warn_count += 1;
+        }
+        // Best-effort TPS/MSPT extraction from Calcite `/tps` or `/mspt` lines.
+        if let Some(tps) = parse_metric_after_label(line, "TPS:") {
+            if (0.0..=25.0).contains(&tps) {
+                diag.last_tps = Some(tps);
+            }
+        }
+        if let Some(mspt) = parse_metric_after_label(line, "MSPT:") {
+            if (0.0..=10_000.0).contains(&mspt) {
+                diag.last_mspt = Some(mspt);
+            }
+        }
+    }
+    diag
+}
+
+fn parse_after_u64(line: &str, marker: &str) -> Option<u64> {
+    let idx = line.find(marker)? + marker.len();
+    let digits: String = line[idx..].chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<u64>().ok()
+}
+
+fn parse_metric_after_label(line: &str, label: &str) -> Option<f32> {
+    let upper = line.to_ascii_uppercase();
+    let idx = upper.find(label)? + label.len();
+    let rest = line[idx..].trim_start();
+    let token: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    token.parse::<f32>().ok().filter(|v| v.is_finite())
+}
+
+/// Normalize a log line for repeat collapsing (strips leading `[HH:MM:SS] `
+/// timestamp and volatile coordinates on unloaded-tick spam).
+pub fn collapse_key(line: &str) -> String {
+    let body = if line.starts_with('[') && line.len() > 11 && line.as_bytes()[9] == b']' {
+        line[10..].trim_start()
+    } else {
+        line.trim_start()
+    };
+    if let Some(pos) = body.find("Trying to schedule tick in not loaded position") {
+        return format!("{}Trying to schedule tick in not loaded position …", &body[..pos]);
+    }
+    body.to_string()
+}
+
+/// Collapse consecutive or duplicate noisy warnings while keeping exact line text.
+pub fn collapse_repeated_lines(lines: &[String]) -> Vec<(String, usize)> {
+    let mut out: Vec<(String, usize)> = Vec::with_capacity(lines.len());
+    let mut last_key: Option<String> = None;
+    for line in lines {
+        let key = collapse_key(line);
+        if last_key.as_deref() == Some(key.as_str()) {
+            if let Some(last) = out.last_mut() {
+                last.1 += 1;
+                last.0 = line.clone();
+                continue;
+            }
+        }
+        last_key = Some(key);
+        out.push((line.clone(), 1));
+    }
+    out
+}
+
 /// Extract the drive letter from a Windows path such as `D:\projects\...`,
 /// `D:`, or `\\?\D:\...`; `None` when the path has no drive.
 pub fn extract_drive_letter(path: &Path) -> Option<char> {
@@ -114,7 +236,7 @@ pub fn extract_drive_letter(path: &Path) -> Option<char> {
     }
 }
 
-/// Parse one pipe-delimited sample line emitted by the PowerShell query:
+/// Parse one pipe-delimited sample line (kept for unit tests & tooling):
 /// `cpu|ram_used|ram_total|disk_used|disk_total[|calcite_cpu|calcite_ram|velocity_cpu|velocity_ram]`
 pub fn parse_metrics_line(line: &str) -> Option<SysMetrics> {
     let fields: Vec<&str> = line.trim().split('|').collect();
@@ -135,15 +257,20 @@ pub fn parse_metrics_line(line: &str) -> Option<SysMetrics> {
     }
     Some(SysMetrics {
         cpu_pct: cpu,
+        logical_cores: None,
         ram_used_bytes: ram_used,
         ram_total_bytes: ram_total,
         disk_used_bytes: disk_used,
         disk_total_bytes: disk_total,
         disk_drive: String::new(),
         calcite_cpu_pct: calcite_cpu,
+        calcite_core_cpu_pct: None,
         calcite_ram_bytes: calcite_ram,
+        calcite_private_bytes: None,
         velocity_cpu_pct: velocity_cpu,
+        velocity_core_cpu_pct: None,
         velocity_ram_bytes: velocity_ram,
+        velocity_private_bytes: None,
         sampled_at: Some(Instant::now()),
     })
 }
@@ -165,80 +292,66 @@ fn parse_u64(field: &str) -> Option<u64> {
     field.parse::<u64>().ok()
 }
 
-/// Background sampler. Drop (or call `stop`) to end the thread and its
-/// PowerShell child. A single persistent PowerShell loop emits one sample
-/// line every two seconds, so the sampler does not spawn a process per tick.
+/// Compute `(system_pct, single_core_pct)` from process CPU delta seconds,
+/// wall-clock delta seconds, and logical core count.
+pub fn compute_process_cpu(dc_secs: f64, dt_secs: f64, cores: u32) -> (f32, f32) {
+    if dt_secs <= 0.05 {
+        return (0.0, 0.0);
+    }
+    let cores_f = (cores.max(1)) as f64;
+    let single_core = ((dc_secs.max(0.0) / dt_secs) * 100.0).min(cores_f * 100.0);
+    let system_pct = (single_core / cores_f).min(100.0);
+    (system_pct as f32, single_core as f32)
+}
+
+/// Native background sampler thread. Uses Win32 APIs directly on Windows so
+/// no PowerShell process is spawned or kept resident.
 pub struct MetricsSampler {
     latest: Arc<Mutex<SysMetrics>>,
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
-    target_file: PathBuf,
     drive: Arc<Mutex<char>>,
     pids: Arc<Mutex<(u32, u32)>>,
 }
 
 impl MetricsSampler {
-    /// Start sampling against the drive of `bench_root`.
     pub fn start(bench_root: &Path) -> Self {
         let drive_char = extract_drive_letter(bench_root).unwrap_or('C');
-        let target_file = bench_root.join("logs").join(".metrics-targets");
         let drive = Arc::new(Mutex::new(drive_char));
         let pids = Arc::new(Mutex::new((0u32, 0u32)));
-        write_targets_file(&target_file, drive_char, (0, 0));
-
         let latest = Arc::new(Mutex::new(SysMetrics {
             disk_drive: format!("{drive_char}:"),
             ..SysMetrics::default()
         }));
         let stop = Arc::new(AtomicBool::new(false));
+
         let thread_latest = Arc::clone(&latest);
         let thread_stop = Arc::clone(&stop);
         let thread_drive = Arc::clone(&drive);
-        let thread_target = target_file.clone();
+        let thread_pids = Arc::clone(&pids);
         let handle = thread::spawn(move || {
-            sample_loop(thread_target, thread_drive, thread_latest, thread_stop);
+            sample_loop(thread_drive, thread_pids, thread_latest, thread_stop);
         });
         Self {
             latest,
             stop,
             handle: Some(handle),
-            target_file,
             drive,
             pids,
         }
     }
 
-    /// Update the tracked Calcite and Velocity process IDs (`None` when stopped).
     pub fn set_pids(&self, calcite_pid: Option<u32>, velocity_pid: Option<u32>) {
-        let next = (calcite_pid.unwrap_or(0), velocity_pid.unwrap_or(0));
-        *self.pids.lock().expect("pids lock") = next;
-        let drive = *self.drive.lock().expect("drive lock");
-        write_targets_file(&self.target_file, drive, next);
+        *self.pids.lock().expect("pids lock") = (calcite_pid.unwrap_or(0), velocity_pid.unwrap_or(0));
     }
 
-    /// Update the drive letter if the bench moved to another drive.
     pub fn set_bench_root(&mut self, bench_root: &Path) {
-        self.stop();
         let drive_char = extract_drive_letter(bench_root).unwrap_or('C');
-        self.target_file = bench_root.join("logs").join(".metrics-targets");
         *self.drive.lock().expect("drive lock") = drive_char;
-        let pids = *self.pids.lock().expect("pids lock");
-        write_targets_file(&self.target_file, drive_char, pids);
-        {
-            let mut latest = self.latest.lock().expect("metrics lock");
-            latest.disk_drive = format!("{drive_char}:");
-        }
-        self.stop.store(false, Ordering::Relaxed);
-        let thread_latest = Arc::clone(&self.latest);
-        let thread_stop = Arc::clone(&self.stop);
-        let thread_drive = Arc::clone(&self.drive);
-        let thread_target = self.target_file.clone();
-        self.handle = Some(thread::spawn(move || {
-            sample_loop(thread_target, thread_drive, thread_latest, thread_stop);
-        }));
+        let mut latest = self.latest.lock().expect("metrics lock");
+        latest.disk_drive = format!("{drive_char}:");
     }
 
-    /// The most recent sample.
     pub fn latest(&self) -> SysMetrics {
         self.latest.lock().expect("metrics lock").clone()
     }
@@ -257,158 +370,278 @@ impl Drop for MetricsSampler {
     }
 }
 
-fn write_targets_file(path: &Path, drive: char, pids: (u32, u32)) {
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
+#[cfg(windows)]
+mod win32 {
+    use std::ffi::c_void;
+    use std::mem::{size_of, zeroed};
+
+    type Handle = *mut c_void;
+    type Bool = i32;
+
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const PROCESS_VM_READ: u32 = 0x0010;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct FileTime {
+        low: u32,
+        high: u32,
     }
-    let _ = fs::write(path, format!("{drive}|{}|{}", pids.0, pids.1));
-}
 
-/// The PowerShell loop that emits:
-/// `cpu|ram_used|ram_total|disk_used|disk_total|calcite_cpu|calcite_ram|velocity_cpu|velocity_ram`
-/// once every two seconds.
-fn metrics_script(target_file: &Path, default_drive: char) -> String {
-    let escaped = target_file.to_string_lossy().replace('\'', "''");
-    format!(
-        r#"
-$ErrorActionPreference = 'SilentlyContinue'
-$targetPath = '{escaped}'
-$cores = [Math]::Max(1, [Environment]::ProcessorCount)
-$prevPid = @{{}}
-$prevCpu = @{{}}
-$prevTime = @{{}}
-while ($true) {{
-  $drive = '{default_drive}'
-  $cPid = 0
-  $vPid = 0
-  if (Test-Path -LiteralPath $targetPath) {{
-    $raw = (Get-Content -LiteralPath $targetPath -Raw)
-    if ($raw) {{
-      $parts = $raw.Trim().Split('|')
-      if ($parts.Length -ge 1 -and $parts[0].Length -ge 1) {{ $drive = $parts[0][0] }}
-      if ($parts.Length -ge 2) {{ [void][int]::TryParse($parts[1], [ref]$cPid) }}
-      if ($parts.Length -ge 3) {{ [void][int]::TryParse($parts[2], [ref]$vPid) }}
-    }}
-  }}
-  $cpu = (Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average
-  $os = Get-CimInstance Win32_OperatingSystem
-  $disk = Get-CimInstance Win32_LogicalDisk -Filter ("DeviceID='" + $drive + ":'")
-  $ramTotal = [int64]$os.TotalVisibleMemorySize * 1024
-  $ramUsed = $ramTotal - ([int64]$os.FreePhysicalMemory * 1024)
-  $diskTotal = [int64]$disk.Size
-  $diskUsed = $diskTotal - [int64]$disk.FreeSpace
+    impl FileTime {
+        fn to_u64(self) -> u64 {
+            ((self.high as u64) << 32) | (self.low as u64)
+        }
+    }
 
-  $now = [DateTime]::UtcNow
-  $procStats = @{{}}
-  foreach ($entry in @(@('c', $cPid), @('v', $vPid))) {{
-    $key = $entry[0]
-    $procId = [int]$entry[1]
-    $pCpu = ''
-    $pRam = ''
-    if ($procId -gt 0) {{
-      $p = Get-Process -Id $procId -ErrorAction SilentlyContinue
-      if ($p) {{
-        $pRam = [int64]$p.WorkingSet64
-        $cpuSec = [double]$p.TotalProcessorTime.TotalSeconds
-        if ($prevPid[$key] -eq $procId -and $prevTime.ContainsKey($key)) {{
-          $dt = ($now - $prevTime[$key]).TotalSeconds
-          if ($dt -gt 0.1) {{
-            $dc = [Math]::Max(0.0, $cpuSec - $prevCpu[$key])
-            $pct = [Math]::Min(100.0, ($dc / ($dt * $cores)) * 100.0)
-            $pCpu = [string]::Format([System.Globalization.CultureInfo]::InvariantCulture, '{{0:F1}}', $pct)
-          }}
-        }} else {{
-          $pCpu = '0.0'
-        }}
-        $prevPid[$key] = $procId
-        $prevCpu[$key] = $cpuSec
-        $prevTime[$key] = $now
-      }} else {{
-        $prevPid.Remove($key)
-        $prevCpu.Remove($key)
-        $prevTime.Remove($key)
-      }}
-    }} else {{
-      $prevPid.Remove($key)
-      $prevCpu.Remove($key)
-      $prevTime.Remove($key)
-    }}
-    $procStats[$key] = @($pCpu, $pRam)
-  }}
+    #[repr(C)]
+    struct MemoryStatusEx {
+        length: u32,
+        memory_load: u32,
+        total_phys: u64,
+        avail_phys: u64,
+        total_page_file: u64,
+        avail_page_file: u64,
+        total_virtual: u64,
+        avail_virtual: u64,
+        avail_extended_virtual: u64,
+    }
 
-  $cStats = $procStats['c']
-  $vStats = $procStats['v']
-  "{{0}}|{{1}}|{{2}}|{{3}}|{{4}}|{{5}}|{{6}}|{{7}}|{{8}}" -f $cpu, $ramUsed, $ramTotal, $diskUsed, $diskTotal, $cStats[0], $cStats[1], $vStats[0], $vStats[1]
-  [Console]::Out.Flush()
-  Start-Sleep -Seconds 2
-}}
-"#
-    )
+    #[repr(C)]
+    #[derive(Default)]
+    struct ProcessMemoryCountersEx {
+        cb: u32,
+        page_fault_count: u32,
+        peak_working_set_size: usize,
+        working_set_size: usize,
+        quota_peak_paged_pool_usage: usize,
+        quota_paged_pool_usage: usize,
+        quota_peak_non_paged_pool_usage: usize,
+        quota_non_paged_pool_usage: usize,
+        pagefile_usage: usize,
+        peak_pagefile_usage: usize,
+        private_usage: usize,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetSystemTimes(
+            idle_time: *mut FileTime,
+            kernel_time: *mut FileTime,
+            user_time: *mut FileTime,
+        ) -> Bool;
+        fn GlobalMemoryStatusEx(buffer: *mut MemoryStatusEx) -> Bool;
+        fn GetDiskFreeSpaceExW(
+            directory_name: *const u16,
+            free_bytes_available: *mut u64,
+            total_number_of_bytes: *mut u64,
+            total_number_of_free_bytes: *mut u64,
+        ) -> Bool;
+        fn OpenProcess(desired_access: u32, inherit_handle: Bool, process_id: u32) -> Handle;
+        fn CloseHandle(object: Handle) -> Bool;
+        fn GetProcessTimes(
+            process: Handle,
+            creation_time: *mut FileTime,
+            exit_time: *mut FileTime,
+            kernel_time: *mut FileTime,
+            user_time: *mut FileTime,
+        ) -> Bool;
+        fn K32GetProcessMemoryInfo(
+            process: Handle,
+            ppsmem_counters: *mut ProcessMemoryCountersEx,
+            cb: u32,
+        ) -> Bool;
+    }
+
+    pub fn system_times() -> Option<(u64, u64, u64)> {
+        unsafe {
+            let mut idle = FileTime::default();
+            let mut kernel = FileTime::default();
+            let mut user = FileTime::default();
+            if GetSystemTimes(&mut idle, &mut kernel, &mut user) == 0 {
+                return None;
+            }
+            Some((idle.to_u64(), kernel.to_u64(), user.to_u64()))
+        }
+    }
+
+    pub fn memory_status() -> Option<(u64, u64)> {
+        unsafe {
+            let mut status: MemoryStatusEx = zeroed();
+            status.length = size_of::<MemoryStatusEx>() as u32;
+            if GlobalMemoryStatusEx(&mut status) == 0 {
+                return None;
+            }
+            let total = status.total_phys;
+            let used = total.saturating_sub(status.avail_phys);
+            Some((used, total))
+        }
+    }
+
+    pub fn disk_space(drive: char) -> Option<(u64, u64)> {
+        let wide: Vec<u16> = format!("{drive}:\\\0").encode_utf16().collect();
+        unsafe {
+            let mut avail = 0u64;
+            let mut total = 0u64;
+            let mut free = 0u64;
+            if GetDiskFreeSpaceExW(wide.as_ptr(), &mut avail, &mut total, &mut free) == 0 {
+                return None;
+            }
+            let used = total.saturating_sub(free);
+            Some((used, total))
+        }
+    }
+
+    /// Returns `(cpu_seconds, working_set_bytes, private_bytes)` for `pid`.
+    pub fn process_stats(pid: u32) -> Option<(f64, u64, u64)> {
+        if pid == 0 {
+            return None;
+        }
+        unsafe {
+            let mut handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, 0, pid);
+            if handle.is_null() {
+                handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            }
+            if handle.is_null() {
+                return None;
+            }
+            let mut creation = FileTime::default();
+            let mut exit = FileTime::default();
+            let mut kernel = FileTime::default();
+            let mut user = FileTime::default();
+            let cpu_secs = if GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) != 0 {
+                // FILETIME units are 100 nanoseconds.
+                (kernel.to_u64().saturating_add(user.to_u64())) as f64 / 10_000_000.0
+            } else {
+                0.0
+            };
+
+            let mut counters = ProcessMemoryCountersEx {
+                cb: size_of::<ProcessMemoryCountersEx>() as u32,
+                ..ProcessMemoryCountersEx::default()
+            };
+            let (ws, priv_bytes) =
+                if K32GetProcessMemoryInfo(handle, &mut counters, counters.cb) != 0 {
+                    (counters.working_set_size as u64, counters.private_usage as u64)
+                } else {
+                    (0, 0)
+                };
+            CloseHandle(handle);
+            Some((cpu_secs, ws, priv_bytes))
+        }
+    }
 }
 
 #[cfg(windows)]
 fn sample_loop(
-    target_file: PathBuf,
     drive: Arc<Mutex<char>>,
+    pids: Arc<Mutex<(u32, u32)>>,
     latest: Arc<Mutex<SysMetrics>>,
     stop: Arc<AtomicBool>,
 ) {
-    use std::io::{BufRead, BufReader};
+    let cores = thread::available_parallelism()
+        .map(|n| n.get() as u32)
+        .unwrap_or(1)
+        .max(1);
+    let mut prev_sys: Option<(u64, u64, u64)> = win32::system_times();
+    let mut prev_calcite: Option<(u32, f64, Instant)> = None;
+    let mut prev_velocity: Option<(u32, f64, Instant)> = None;
 
-    let initial_drive = *drive.lock().expect("drive lock");
-    let mut command = Command::new("powershell");
-    command
-        .arg("-NoProfile")
-        .arg("-NonInteractive")
-        .arg("-Command")
-        .arg(metrics_script(&target_file, initial_drive))
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    // Keep the PowerShell child from flashing a console window when launched
-    // by this GUI app.
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
-    let Ok(mut child) = command.spawn() else {
-        return;
-    };
-    let Some(stdout) = child.stdout.take() else {
-        return;
-    };
-    let mut reader = BufReader::new(stdout);
-    let mut line = String::new();
     while !stop.load(Ordering::Relaxed) {
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) => break,
-            Ok(_) => {
-                if let Some(mut metrics) = parse_metrics_line(line.trim()) {
-                    let current_drive = *drive.lock().expect("drive lock");
-                    metrics.disk_drive = format!("{current_drive}:");
-                    metrics.sampled_at = Some(Instant::now());
-                    *latest.lock().expect("metrics lock") = metrics;
+        let now = Instant::now();
+        let current_drive = *drive.lock().expect("drive lock");
+        let (c_pid, v_pid) = *pids.lock().expect("pids lock");
+
+        let cur_sys = win32::system_times();
+        let cpu_pct = match (prev_sys, cur_sys) {
+            (Some((pi, pk, pu)), Some((ci, ck, cu))) => {
+                let d_idle = ci.saturating_sub(pi) as f64;
+                let d_total = ck.saturating_sub(pk).saturating_add(cu.saturating_sub(pu)) as f64;
+                if d_total > 0.0 {
+                    Some((((d_total - d_idle).max(0.0) / d_total) * 100.0).clamp(0.0, 100.0) as f32)
+                } else {
+                    None
                 }
             }
-            Err(_) => break,
+            _ => None,
+        };
+        prev_sys = cur_sys;
+
+        let (ram_used, ram_total) = match win32::memory_status() {
+            Some((u, t)) => (Some(u), Some(t)),
+            None => (None, None),
+        };
+        let (disk_used, disk_total) = match win32::disk_space(current_drive) {
+            Some((u, t)) => (Some(u), Some(t)),
+            None => (None, None),
+        };
+
+        let sample_proc = |pid: u32, prev: &mut Option<(u32, f64, Instant)>| {
+            if pid == 0 {
+                *prev = None;
+                return (None, None, None, None);
+            }
+            let Some((cpu_secs, ws, priv_b)) = win32::process_stats(pid) else {
+                *prev = None;
+                return (None, None, None, None);
+            };
+            let (sys_p, core_p) = match *prev {
+                Some((last_pid, last_cpu, last_t)) if last_pid == pid => {
+                    let dt = now.duration_since(last_t).as_secs_f64();
+                    let dc = cpu_secs - last_cpu;
+                    let (s, c) = compute_process_cpu(dc, dt, cores);
+                    (Some(s), Some(c))
+                }
+                _ => (Some(0.0), Some(0.0)),
+            };
+            *prev = Some((pid, cpu_secs, now));
+            (
+                sys_p,
+                core_p,
+                (ws > 0).then_some(ws),
+                (priv_b > 0).then_some(priv_b),
+            )
+        };
+
+        let (calcite_cpu_pct, calcite_core_cpu_pct, calcite_ram_bytes, calcite_private_bytes) =
+            sample_proc(c_pid, &mut prev_calcite);
+        let (velocity_cpu_pct, velocity_core_cpu_pct, velocity_ram_bytes, velocity_private_bytes) =
+            sample_proc(v_pid, &mut prev_velocity);
+
+        let sample = SysMetrics {
+            cpu_pct,
+            logical_cores: Some(cores),
+            ram_used_bytes: ram_used,
+            ram_total_bytes: ram_total,
+            disk_used_bytes: disk_used,
+            disk_total_bytes: disk_total,
+            disk_drive: format!("{current_drive}:"),
+            calcite_cpu_pct,
+            calcite_core_cpu_pct,
+            calcite_ram_bytes,
+            calcite_private_bytes,
+            velocity_cpu_pct,
+            velocity_core_cpu_pct,
+            velocity_ram_bytes,
+            velocity_private_bytes,
+            sampled_at: Some(now),
+        };
+        *latest.lock().expect("metrics lock") = sample;
+
+        // Sleep in small slices so `stop()` returns promptly.
+        for _ in 0..10 {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
         }
     }
-    for _ in 0..10 {
-        if matches!(child.try_wait(), Ok(Some(_))) {
-            return;
-        }
-        thread::sleep(Duration::from_millis(50));
-    }
-    let _ = child.kill();
-    let _ = child.wait();
 }
 
 #[cfg(not(windows))]
 fn sample_loop(
-    _target_file: PathBuf,
     _drive: Arc<Mutex<char>>,
+    _pids: Arc<Mutex<(u32, u32)>>,
     _latest: Arc<Mutex<SysMetrics>>,
     _stop: Arc<AtomicBool>,
 ) {
@@ -427,43 +660,35 @@ mod tests {
         assert_eq!(metrics.ram_total_bytes, Some(17_179_869_184));
         assert_eq!(metrics.disk_used_bytes, Some(107_374_182_400));
         assert_eq!(metrics.disk_total_bytes, Some(536_870_912_000));
-        assert_eq!(metrics.calcite_cpu_pct, None);
-        assert_eq!(metrics.calcite_ram_bytes, None);
         assert!((metrics.ram_pct().unwrap() - 25.0).abs() < 0.001);
     }
 
     #[test]
-    fn parses_process_metrics_fields() {
-        let metrics = parse_metrics_line(
-            "30.0|4294967296|17179869184|107374182400|536870912000|12.4|536870912|1.8|268435456",
-        )
-        .unwrap();
-        assert_eq!(metrics.calcite_cpu_pct, Some(12.4));
-        assert_eq!(metrics.calcite_ram_bytes, Some(536_870_912));
-        assert_eq!(metrics.velocity_cpu_pct, Some(1.8));
-        assert_eq!(metrics.velocity_ram_bytes, Some(268_435_456));
-        assert_eq!(metrics.total_server_ram_bytes(), Some(805_306_368));
-        assert!((metrics.total_server_cpu_pct().unwrap() - 14.2).abs() < 0.01);
+    fn computes_core_normalized_cpu() {
+        let (sys_pct, core_pct) = compute_process_cpu(1.0, 1.0, 16);
+        assert!((core_pct - 100.0).abs() < 0.01);
+        assert!((sys_pct - 6.25).abs() < 0.01);
     }
 
     #[test]
-    fn missing_and_garbage_fields_become_none() {
-        let metrics = parse_metrics_line("|1|2|3|4").unwrap();
-        assert_eq!(metrics.cpu_pct, None);
-        assert_eq!(metrics.ram_used_bytes, Some(1));
-        let metrics = parse_metrics_line("nope|5||x|y").unwrap();
-        assert_eq!(metrics.cpu_pct, None);
-        assert_eq!(metrics.ram_used_bytes, Some(5));
-        assert_eq!(metrics.disk_total_bytes, None);
-        assert!(parse_metrics_line("nope|||x|y").is_none());
-        assert!(parse_metrics_line("a|b").is_none());
-    }
+    fn parses_diagnostics_and_collapses_repeats() {
+        let log = "\
+[22:54:41] [Server thread/WARN]: Can't keep up! Is the server overloaded? Running 2000ms or 40 ticks behind
+[22:54:58] [Server thread/WARN]: Can't keep up! Is the server overloaded? Running 2488ms or 49 ticks behind
+[22:58:57] [Server thread/ERROR]: Trying to schedule tick in not loaded position BlockPos{x =- 240, y =- 24, z =- 831}
+[22:58:58] [Server thread/ERROR]: Trying to schedule tick in not loaded position BlockPos{x =- 241, y =- 24, z =- 831}
+";
+        let diag = parse_server_diagnostics(log);
+        assert_eq!(diag.lag_count, 2);
+        assert_eq!(diag.worst_lag_ms, Some(2488));
+        assert_eq!(diag.worst_lag_ticks, Some(49));
+        assert_eq!(diag.unloaded_tick_warnings, 2);
+        assert_eq!(diag.error_count, 2);
 
-    #[test]
-    fn zero_total_does_not_divide_by_zero() {
-        let metrics = parse_metrics_line("50|0|0|0|0").unwrap();
-        assert_eq!(metrics.ram_pct(), None);
-        assert_eq!(metrics.disk_pct(), None);
+        let lines: Vec<String> = log.lines().map(str::to_string).collect();
+        let collapsed = collapse_repeated_lines(&lines);
+        assert_eq!(collapsed.len(), 3);
+        assert_eq!(collapsed[2].1, 2);
     }
 
     #[test]

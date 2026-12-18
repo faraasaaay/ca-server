@@ -221,14 +221,29 @@ impl BenchLayout {
         dirs_app_data().join("playit_gg").join("playit.toml")
     }
 
-    /// True when the Playit daemon binary is present.
+    /// True when the Playit daemon binary is present (local or shared).
     pub fn has_playit(&self) -> bool {
-        self.playitd_exe().is_file()
+        self.playitd_exe().is_file() || crate::instances::shared_playitd_exe().is_file()
+    }
+
+    /// Resolve an accessible Playit daemon executable (instance-local first, then shared).
+    pub fn resolve_playitd_exe(&self) -> PathBuf {
+        let local = self.playitd_exe();
+        if local.is_file() {
+            local
+        } else {
+            let shared = crate::instances::shared_playitd_exe();
+            if shared.is_file() {
+                shared
+            } else {
+                local
+            }
+        }
     }
 
     /// Resolve an accessible Playit secret without requiring admin privileges.
-    /// Checks the bench-owned `playit.toml`, then `secret.key`, and finally
-    /// `%LOCALAPPDATA%\playit_gg\playit.toml` only if readable by the current user.
+    /// Checks the bench-owned `playit.toml`, `secret.key`, shared `playit/playit.toml`,
+    /// and finally `%LOCALAPPDATA%\playit_gg\playit.toml`.
     pub fn resolve_playit_secret(&self) -> PlayitSecretResolution {
         let bench_toml = self.playit_bench_secret_path();
         if is_readable_non_empty(&bench_toml) {
@@ -247,6 +262,23 @@ impl BenchLayout {
                 };
             }
         }
+        let shared_toml = crate::instances::shared_playit_toml();
+        if is_readable_non_empty(&shared_toml) {
+            return PlayitSecretResolution::TomlFile {
+                path: shared_toml,
+                source: PlayitSecretSource::BenchToml,
+            };
+        }
+        let shared_key = crate::instances::shared_playit_dir().join("secret.key");
+        if let Ok(raw) = fs::read_to_string(&shared_key) {
+            let trimmed = raw.trim().to_string();
+            if !trimmed.is_empty() {
+                return PlayitSecretResolution::RawKey {
+                    key: trimmed,
+                    path: shared_key,
+                };
+            }
+        }
         let legacy = Self::playit_secret_path();
         if is_readable_non_empty(&legacy) {
             return PlayitSecretResolution::TomlFile {
@@ -262,9 +294,10 @@ impl BenchLayout {
         self.has_playit() && self.resolve_playit_secret().is_configured()
     }
 
-    /// Locate `java.exe` under the bench's bundled JDK.
+    /// Locate `java.exe` under the bench's bundled JDK or the shared JDK folder.
     pub fn find_java(&self) -> Option<PathBuf> {
         find_file(&self.jdk_dir(), "java.exe")
+            .or_else(|| find_file(&crate::instances::shared_jdk_dir(), "java.exe"))
     }
 
     /// True when the bench has everything needed to start in full proxy mode.
@@ -1164,10 +1197,8 @@ pub const PLAYITD_URL: &str =
     "https://github.com/playit-cloud/playit-agent/releases/latest/download/playitd-windows-x86_64-signed.exe";
 
 /// Latest Velocity "server:default" download descriptor from the PaperMC API.
-///
-/// The API base is configurable in one place so a future API change is a
-/// one-line update.
-pub fn resolve_velocity_download() -> Result<(String, String), String> {
+/// Returns `(download_url, version, build_number)`.
+pub fn resolve_velocity_download_full() -> Result<(String, String, Option<u64>), String> {
     let project_url = "https://fill.papermc.io/v3/projects/velocity";
     let project = fetch_text(project_url, 512 * 1024)?;
 
@@ -1185,6 +1216,12 @@ pub fn resolve_velocity_download() -> Result<(String, String), String> {
     let meta = fetch_text(&meta_url, 512 * 1024)?;
     let url = find_download_url(&meta)
         .ok_or_else(|| "Couldn't find the Velocity download URL".to_string())?;
+    Ok((url, version, Some(build)))
+}
+
+/// Latest Velocity "server:default" download descriptor from the PaperMC API.
+pub fn resolve_velocity_download() -> Result<(String, String), String> {
+    let (url, version, _) = resolve_velocity_download_full()?;
     Ok((url, version))
 }
 
@@ -2281,8 +2318,17 @@ impl RunningBench {
         Self::start_with_mode(layout, load_proxy_stack_enabled(layout))
     }
 
-    /// Start Calcite (and Velocity if `proxy_enabled` is true).
+    /// Start Calcite (and Velocity if `proxy_enabled` is true) with default 1 GB Velocity heap.
     pub fn start_with_mode(layout: &BenchLayout, proxy_enabled: bool) -> Result<Self, String> {
+        Self::start_with_options(layout, proxy_enabled, 1024)
+    }
+
+    /// Start Calcite (and Velocity if `proxy_enabled` is true) with a configurable Velocity heap.
+    pub fn start_with_options(
+        layout: &BenchLayout,
+        proxy_enabled: bool,
+        velocity_heap_mb: u32,
+    ) -> Result<Self, String> {
         if !layout.is_ready_for_mode(proxy_enabled) {
             return Err(
                 "The bench is not set up yet. Finish setup before starting the server.".to_string(),
@@ -2330,12 +2376,15 @@ impl RunningBench {
         }
 
         let velocity = if let Some(java) = java {
+            let max_mb = velocity_heap_mb.clamp(256, 8192);
+            let min_mb = (max_mb / 2).clamp(256, max_mb);
             let velocity_out = open_log(&layout.velocity_log())?;
             let velocity_err = velocity_out.try_clone().map_err(|e| e.to_string())?;
             let mut velocity_cmd = Command::new(&java);
             velocity_cmd
-                .arg("-Xms512M")
-                .arg("-Xmx1G")
+                .arg(format!("-Xms{min_mb}M"))
+                .arg(format!("-Xmx{max_mb}M"))
+                .arg("-XX:+UseG1GC")
                 .arg("-jar")
                 .arg("velocity.jar")
                 .current_dir(layout.velocity_dir())
@@ -2471,7 +2520,8 @@ impl RunningPlayit {
             Some(PlayitSecretResolution::Missing) | None => layout.playit_bench_secret_path(),
         };
 
-        let mut command = Command::new(layout.playitd_exe());
+        let exe_path = layout.resolve_playitd_exe();
+        let mut command = Command::new(&exe_path);
         command
             .arg("--socket-path")
             .arg(&pipe_path)
@@ -2479,7 +2529,7 @@ impl RunningPlayit {
             .arg(secret_path)
             .arg("--log-path")
             .arg(layout.playit_log())
-            .current_dir(layout.playit_dir())
+            .current_dir(exe_path.parent().unwrap_or_else(|| layout.root()))
             .stdin(Stdio::null())
             .stdout(Stdio::from(console_out))
             .stderr(Stdio::from(console_err));

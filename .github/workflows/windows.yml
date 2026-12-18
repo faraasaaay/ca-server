@@ -3,8 +3,12 @@ name: Windows build
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -30,6 +34,27 @@ jobs:
         with:
           key: windows-x64
 
+      - name: Prepare build metadata
+        id: meta
+        shell: pwsh
+        run: |
+          $sha = "${{ github.sha }}"
+          $shortSha = if ($sha.Length -ge 7) { $sha.Substring(0, 7) } else { $sha }
+          $buildTime = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+          $isTag = "${{ github.ref }}".StartsWith("refs/tags/v")
+          $version = if ($isTag) {
+            "${{ github.ref_name }}".TrimStart("v")
+          } else {
+            (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          }
+          "APP_BUILD_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "APP_BUILD_SHA=$shortSha" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "APP_BUILD_TIME=$buildTime" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "short_sha=$shortSha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "build_time=$buildTime" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "is_tag=$($isTag.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
       - name: cargo check
         run: cargo check --locked
 
@@ -39,9 +64,70 @@ jobs:
       - name: Build release
         run: cargo build --locked --release
 
-      - name: Upload executable
+      - name: Package release assets
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $exeName = "calcite-server-windows-x64.exe"
+          Copy-Item "target/release/calcite-server.exe" "dist/$exeName" -Force
+          $hash = (Get-FileHash -Algorithm SHA256 "dist/$exeName").Hash.ToLowerInvariant()
+          "$hash  $exeName" | Set-Content -Path "dist/SHA256SUMS.txt" -Encoding ascii
+          $tag = if ("${{ steps.meta.outputs.is_tag }}" -eq "true") {
+            "${{ github.ref_name }}"
+          } else {
+            "v${{ steps.meta.outputs.version }}"
+          }
+          $manifest = [ordered]@{
+            version      = "${{ steps.meta.outputs.version }}"
+            tag          = $tag
+            commit       = "${{ steps.meta.outputs.short_sha }}"
+            published_at = "${{ steps.meta.outputs.build_time }}"
+            asset_name   = $exeName
+            asset_url    = "https://github.com/${{ github.repository }}/releases/download/$tag/$exeName"
+            sha256       = $hash
+            notes_url    = "https://github.com/${{ github.repository }}/releases/tag/$tag"
+          }
+          $manifest | ConvertTo-Json -Depth 4 | Set-Content -Path "dist/latest.json" -Encoding utf8
+
+      - name: Upload executable artifact
         uses: actions/upload-artifact@v4
         with:
           name: calcite-server-windows-x64
-          path: target/release/calcite-server.exe
+          path: dist/*
           if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download packaged assets
+        uses: actions/download-artifact@v4
+        with:
+          name: calcite-server-windows-x64
+          path: dist
+
+      - name: Verify release files
+        run: |
+          ls -la dist
+          test -f dist/calcite-server-windows-x64.exe
+          test -f dist/SHA256SUMS.txt
+          test -f dist/latest.json
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: Calcite Server ${{ github.ref_name }}
+          generate_release_notes: true
+          make_latest: "true"
+          draft: false
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          files: |
+            dist/calcite-server-windows-x64.exe
+            dist/SHA256SUMS.txt
+            dist/latest.json
