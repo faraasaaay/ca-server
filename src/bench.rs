@@ -11,8 +11,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use crate::backend::{
-    self, BackupEntry, BenchComponent, BenchLayout, CachedPlayer, OnlinePlayer, PlayitSecretSource,
-    Properties, RunningBench, RunningPlayit, VelocityConfig, WorldDetails,
+    self, BackupEntry, BenchComponent, BenchLayout, CachedPlayer, CalciteArchVariant,
+    CalciteInstallMeta, CalciteReleaseSummary, CalciteUpdateOutcome, OnlinePlayer,
+    PlayitSecretSource, Properties, RunningBench, RunningPlayit, VelocityConfig, WorldDetails,
 };
 use crate::metrics::{MetricsHistory, MetricsSampler, SysMetrics};
 use crate::playit_ipc::{ClientRequest, PlayitLifecycle, PlayitSnapshot};
@@ -64,6 +65,20 @@ pub enum LifecycleMessage {
     PlayitStopDone(Result<(), String>),
     MoveDone(Result<(BenchLayout, Option<String>), String>),
     StackToggleDone(Result<(bool, Option<(u32, Option<u32>)>), String>),
+    CalciteCheckDone {
+        result: Result<CalciteReleaseSummary, String>,
+        auto_prompt: bool,
+    },
+    CalciteUpdateProgress(backend::SetupProgress),
+    CalciteUpdateDone {
+        result: Result<
+            (
+                CalciteUpdateOutcome,
+                Option<Result<(u32, Option<u32>), String>>,
+            ),
+            String,
+        >,
+    },
 }
 
 /// State of the Playit.gg tunnel daemon.
@@ -175,6 +190,15 @@ pub struct BenchState {
     pub playit_secret_source: PlayitSecretSource,
     pub playit_secret_path: Option<String>,
     pub moving: bool,
+    pub calcite_meta: Option<CalciteInstallMeta>,
+    pub calcite_latest: Option<CalciteReleaseSummary>,
+    pub calcite_update_checking: bool,
+    pub calcite_update_error: Option<String>,
+    pub calcite_updating: bool,
+    pub calcite_update_step: String,
+    pub calcite_update_detail: String,
+    pub last_update_backup: Option<String>,
+    pub pending_update_dialog: bool,
     config_reload_pending: bool,
     /// When the current run started (for the uptime metric).
     pub started_at: Option<std::time::Instant>,
@@ -253,6 +277,15 @@ impl BenchState {
             playit_secret_source: PlayitSecretSource::Missing,
             playit_secret_path: None,
             moving: false,
+            calcite_meta: None,
+            calcite_latest: None,
+            calcite_update_checking: false,
+            calcite_update_error: None,
+            calcite_updating: false,
+            calcite_update_step: String::new(),
+            calcite_update_detail: String::new(),
+            last_update_backup: None,
+            pending_update_dialog: false,
             config_reload_pending: false,
             started_at: None,
             world_bytes: 0,
@@ -357,6 +390,7 @@ impl BenchState {
             .collect();
         self.backup_entries = backend::list_backup_entries(&self.layout);
         self.proxy_stack_enabled = backend::load_proxy_stack_enabled(&self.layout);
+        self.calcite_meta = backend::load_calcite_meta(&self.layout);
         self.refresh_playit_secret_status();
         self.refresh_world();
     }
@@ -364,7 +398,7 @@ impl BenchState {
     /// Refresh the world details (expensive folder walk, so it runs on a slow
     /// cadence and after lifecycle changes).
     pub fn refresh_world(&mut self) {
-        let world = self.layout.calcite_dir().join("world");
+        let (_, world) = backend::resolve_world_dir(&self.layout);
         self.world_bytes = backend::dir_size(&world);
         self.world_modified = backend::dir_modified(&world);
         self.world_details = backend::inspect_world(&self.layout);
@@ -710,13 +744,249 @@ impl BenchState {
                         }
                     }
                 }
+                LifecycleMessage::CalciteCheckDone {
+                    result,
+                    auto_prompt,
+                } => {
+                    self.calcite_update_checking = false;
+                    match result {
+                        Ok(release) => {
+                            let avail = backend::is_calcite_update_available(
+                                self.calcite_meta.as_ref(),
+                                &release,
+                            );
+                            let skipped = self
+                                .calcite_meta
+                                .as_ref()
+                                .and_then(|m| m.skipped_tag.as_deref())
+                                == Some(release.tag.as_str());
+                            self.calcite_latest = Some(release);
+                            self.calcite_update_error = None;
+                            if auto_prompt
+                                && avail
+                                && !skipped
+                                && self.layout.calcite_exe().is_file()
+                            {
+                                self.pending_update_dialog = true;
+                            }
+                        }
+                        Err(err) => {
+                            self.calcite_update_error = Some(err);
+                        }
+                    }
+                }
+                LifecycleMessage::CalciteUpdateProgress(progress) => {
+                    self.calcite_update_step = progress.step;
+                    self.calcite_update_detail = progress.detail;
+                }
+                LifecycleMessage::CalciteUpdateDone { result } => {
+                    self.calcite_updating = false;
+                    self.starting = false;
+                    self.stopping = false;
+                    match result {
+                        Ok((outcome, restart_opt)) => {
+                            self.calcite_update_error = None;
+                            self.calcite_meta = backend::load_calcite_meta(&self.layout);
+                            let backup_name = outcome
+                                .backup_archive
+                                .as_ref()
+                                .and_then(|p| p.file_name())
+                                .and_then(|n| n.to_str())
+                                .map(str::to_string);
+                            self.last_update_backup = backup_name.clone();
+                            self.refresh_static();
+                            self.calcite_update_step = "Complete".to_string();
+                            self.calcite_update_detail = match &backup_name {
+                                Some(name) => format!(
+                                    "Updated Calcite to {} ({}). World backed up to {}.",
+                                    outcome.version, outcome.tag, name
+                                ),
+                                None => format!(
+                                    "Updated Calcite to {} ({}).",
+                                    outcome.version, outcome.tag
+                                ),
+                            };
+                            self.action_note = Some(self.calcite_update_detail.clone());
+                            match restart_opt {
+                                Some(Ok((c_pid, v_pid))) => {
+                                    self.phase = Phase::Running;
+                                    self.error = None;
+                                    self.started_at = Some(std::time::Instant::now());
+                                    self.metrics.set_pids(Some(c_pid), v_pid);
+                                }
+                                Some(Err(err)) => {
+                                    self.phase = Phase::Failed;
+                                    self.started_at = None;
+                                    self.metrics.set_pids(None, None);
+                                    self.error = Some(format!(
+                                        "Calcite updated, but restarting server failed: {err}"
+                                    ));
+                                }
+                                None => {
+                                    self.phase =
+                                        if self.layout.is_ready_for_mode(self.proxy_stack_enabled) {
+                                            Phase::Stopped
+                                        } else {
+                                            Phase::NeedsSetup
+                                        };
+                                    self.error = None;
+                                    self.started_at = None;
+                                    self.metrics.set_pids(None, None);
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            self.calcite_update_step = "Failed".to_string();
+                            self.calcite_update_detail = err.clone();
+                            self.calcite_update_error = Some(err.clone());
+                            if !self
+                                .bench
+                                .lock()
+                                .expect("bench lock")
+                                .as_mut()
+                                .is_some_and(|r| r.is_running())
+                            {
+                                self.phase =
+                                    if self.layout.is_ready_for_mode(self.proxy_stack_enabled) {
+                                        Phase::Stopped
+                                    } else {
+                                        Phase::NeedsSetup
+                                    };
+                                self.started_at = None;
+                                self.metrics.set_pids(None, None);
+                            }
+                            self.error = Some(format!("Calcite update failed: {err}"));
+                        }
+                    }
+                }
             }
         }
         changed
     }
 
+    pub fn is_calcite_update_available(&self) -> bool {
+        self.calcite_latest
+            .as_ref()
+            .is_some_and(|latest| backend::is_calcite_update_available(self.calcite_meta.as_ref(), latest))
+    }
+
+    pub fn take_pending_update_dialog(&mut self) -> bool {
+        std::mem::take(&mut self.pending_update_dialog)
+    }
+
+    /// Check `https://calcitemc.com/api/releases.json` in a background worker.
+    pub fn check_calcite_update(&mut self, auto_prompt: bool) {
+        if self.calcite_update_checking || self.calcite_updating {
+            return;
+        }
+        self.calcite_update_checking = true;
+        self.calcite_update_error = None;
+        let sender = self.sender.clone();
+        thread::spawn(move || {
+            let result = backend::fetch_latest_calcite_release();
+            let _ = sender.send(LifecycleMessage::CalciteCheckDone {
+                result,
+                auto_prompt,
+            });
+        });
+    }
+
+    /// Persist a skipped build tag so startup does not re-open the dialog for the same release.
+    pub fn skip_calcite_tag(&mut self, tag: &str) {
+        if backend::set_skipped_calcite_tag(&self.layout, tag).is_ok() {
+            self.calcite_meta = backend::load_calcite_meta(&self.layout);
+        }
+    }
+
+    /// Back up the world and update `calcite.exe` cleanly in a background worker.
+    pub fn update_calcite(&mut self, variant: CalciteArchVariant, restart_if_running: bool) {
+        if self.calcite_updating
+            || self.setting_up
+            || self.moving
+            || self.starting
+            || self.stopping
+            || self.restarting
+        {
+            return;
+        }
+        let Some(release) = self.calcite_latest.clone() else {
+            self.calcite_update_error =
+                Some("Check for updates first to fetch the latest Calcite release.".to_string());
+            return;
+        };
+
+        let was_running = self.phase.is_running();
+        self.calcite_updating = true;
+        self.calcite_update_error = None;
+        self.error = None;
+        self.last_update_backup = None;
+        if was_running {
+            self.stopping = true;
+            self.phase = Phase::Stopping;
+            self.calcite_update_step = "Stopping server".to_string();
+            self.calcite_update_detail =
+                "Stopping Calcite cleanly before backing up your world…".to_string();
+        } else {
+            self.calcite_update_step = "World backup".to_string();
+            self.calcite_update_detail =
+                "Backing up your world before updating Calcite…".to_string();
+        }
+
+        let layout = self.layout.clone();
+        let proxy_enabled = self.proxy_stack_enabled;
+        let sender = self.sender.clone();
+        let bench = Arc::clone(&self.bench);
+        thread::spawn(move || {
+            if was_running {
+                let stop_res = match bench.lock().expect("bench lock").take() {
+                    Some(mut running) => running.stop(),
+                    None => Ok(()),
+                };
+                if let Err(err) = stop_res {
+                    let _ = sender.send(LifecycleMessage::CalciteUpdateDone {
+                        result: Err(format!("Couldn't stop running server before update: {err}")),
+                    });
+                    return;
+                }
+            }
+
+            let update_res = backend::update_calcite(&layout, &release, variant, &mut |progress| {
+                let _ = sender.send(LifecycleMessage::CalciteUpdateProgress(progress));
+            });
+
+            let result = match update_res {
+                Ok(outcome) => {
+                    let restart_opt = if was_running && restart_if_running {
+                        let _ = sender.send(LifecycleMessage::CalciteUpdateProgress(
+                            backend::SetupProgress {
+                                step: "Starting".to_string(),
+                                detail: "Restarting server with updated Calcite…".to_string(),
+                            },
+                        ));
+                        let start_res = RunningBench::start_with_mode(&layout, proxy_enabled)
+                            .map(|running| {
+                                let pids = running.pids();
+                                *bench.lock().expect("bench lock") = Some(running);
+                                pids
+                            });
+                        Some(start_res)
+                    } else {
+                        None
+                    };
+                    Ok((outcome, restart_opt))
+                }
+                Err(err) => Err(err),
+            };
+            let _ = sender.send(LifecycleMessage::CalciteUpdateDone { result });
+        });
+    }
+
     pub fn start(&mut self) {
-        if self.phase.is_busy() || !self.layout.is_ready_for_mode(self.proxy_stack_enabled) {
+        if self.phase.is_busy()
+            || self.calcite_updating
+            || self.moving
+            || !self.layout.is_ready_for_mode(self.proxy_stack_enabled)
+        {
             return;
         }
         self.starting = true;
@@ -740,7 +1010,7 @@ impl BenchState {
     }
 
     pub fn stop(&mut self) {
-        if self.stopping || self.setting_up {
+        if self.stopping || self.setting_up || self.calcite_updating {
             return;
         }
         self.stopping = true;
@@ -757,7 +1027,11 @@ impl BenchState {
     }
 
     pub fn restart(&mut self) {
-        if self.phase.is_busy() || !self.layout.is_ready_for_mode(self.proxy_stack_enabled) {
+        if self.phase.is_busy()
+            || self.calcite_updating
+            || self.moving
+            || !self.layout.is_ready_for_mode(self.proxy_stack_enabled)
+        {
             return;
         }
         self.restarting = true;
@@ -1223,6 +1497,7 @@ impl BenchState {
             || self.tunnel_phase.is_busy()
             || self.moving
             || self.setting_up
+            || self.calcite_updating
         {
             self.error = Some(
                 "Stop the server and Playit.gg tunnel before moving the bench to another drive."
@@ -1254,7 +1529,7 @@ impl BenchState {
     /// Turn Velocity and Geyser/Floodgate on or off together (Bedrock support vs
     /// Java-only direct mode). Playit.gg is controlled independently.
     pub fn set_proxy_stack_enabled(&mut self, enabled: bool) {
-        if self.phase.is_busy() || self.setting_up || self.moving {
+        if self.phase.is_busy() || self.setting_up || self.moving || self.calcite_updating {
             return;
         }
         let was_running = self.phase.is_running();
@@ -1307,7 +1582,7 @@ impl BenchState {
     }
 
     pub fn setup(&mut self) {
-        if self.setting_up {
+        if self.setting_up || self.calcite_updating {
             return;
         }
         self.setting_up = true;
@@ -1328,7 +1603,7 @@ impl BenchState {
     /// Import an already-installed bench (Calcite, Velocity, JDK, Playit.gg)
     /// from another folder instead of downloading everything again.
     pub fn import_bench(&mut self, source_root: String) {
-        if self.setting_up {
+        if self.setting_up || self.calcite_updating {
             return;
         }
         self.setting_up = true;

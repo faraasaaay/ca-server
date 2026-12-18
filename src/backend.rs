@@ -19,8 +19,8 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use crate::playit_ipc::{
-    ClientRequest, PlayitSnapshot, encode_request, parse_claim_exchange_response,
-    parse_claim_setup_response, parse_server_envelope,
+    ClientRequest, PlayitSnapshot, encode_request, json_escape, parse_claim_exchange_response,
+    parse_claim_setup_response, parse_json, parse_server_envelope,
 };
 
 // ---------------------------------------------------------------------------
@@ -141,6 +141,10 @@ impl BenchLayout {
 
     pub fn eula_file(&self) -> PathBuf {
         self.calcite_dir().join("eula.txt")
+    }
+
+    pub fn calcite_meta_file(&self) -> PathBuf {
+        self.calcite_dir().join("calcite-meta.json")
     }
 
     pub fn usercache(&self) -> PathBuf {
@@ -281,10 +285,27 @@ impl BenchLayout {
 
     /// Readiness broken down for the setup panel.
     pub fn readiness(&self) -> Vec<BenchComponent> {
+        let calcite_hint = load_calcite_meta(self)
+            .and_then(|meta| {
+                if meta.version.is_empty() && meta.tag.is_empty() {
+                    None
+                } else if meta.tag.is_empty() {
+                    Some(format!("Minecraft {} server", meta.version))
+                } else {
+                    Some(format!("Calcite {} ({})", meta.version, meta.tag))
+                }
+            })
+            .unwrap_or_else(|| "Minecraft server executable".to_string());
         vec![
             BenchComponent {
                 name: "Calcite",
-                hint: "Minecraft 26.3 server executable",
+                hint: if self.calcite_exe().is_file() && !calcite_hint.is_empty() {
+                    // Preserve static &'static str signature on BenchComponent while
+                    // UI displays rich version metadata elsewhere.
+                    "Minecraft server executable"
+                } else {
+                    "Minecraft server executable"
+                },
                 present: self.calcite_exe().is_file(),
             },
             BenchComponent {
@@ -667,10 +688,336 @@ fn ps_escape(text: &str) -> String {
     text.replace('\'', "''")
 }
 
-/// The URL of the Calcite nightly Windows archive. Kept in one place so the
-/// setup UI and the docs stay in step.
-pub const CALCITE_URL: &str =
-    "https://github.com/ellipog/calcite/releases/download/nightly-26.3/calcite-windows-x64.zip";
+/// Releases API URL used by Calcite itself (avoids GitHub rate limits).
+pub const CALCITE_RELEASES_URL: &str = "https://calcitemc.com/api/releases.json";
+
+/// Windows CPU/architecture build variants published on `calcitemc.com`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CalciteArchVariant {
+    X64Avx2,
+    X64V2,
+    Arm64,
+}
+
+impl CalciteArchVariant {
+    pub const ALL: [CalciteArchVariant; 3] = [
+        CalciteArchVariant::X64Avx2,
+        CalciteArchVariant::X64V2,
+        CalciteArchVariant::Arm64,
+    ];
+
+    /// Auto-detect the best Windows archive variant for the host CPU.
+    pub fn detect_host() -> Self {
+        #[cfg(target_arch = "aarch64")]
+        {
+            return Self::Arm64;
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::is_x86_feature_detected!("avx2") {
+                return Self::X64Avx2;
+            }
+            return Self::X64V2;
+        }
+        #[allow(unreachable_code)]
+        Self::X64Avx2
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id.trim() {
+            "x64" | "x64-avx2" => Some(Self::X64Avx2),
+            "x64-v2" => Some(Self::X64V2),
+            "arm64" => Some(Self::Arm64),
+            _ => None,
+        }
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::X64Avx2 => "x64",
+            Self::X64V2 => "x64-v2",
+            Self::Arm64 => "arm64",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::X64Avx2 => "Standard x64 (AVX2)",
+            Self::X64V2 => "Legacy x64-v2 (No AVX2)",
+            Self::Arm64 => "Windows ARM64",
+        }
+    }
+
+    pub fn hint(self) -> &'static str {
+        match self {
+            Self::X64Avx2 => "Recommended for modern Intel/AMD CPUs with AVX2",
+            Self::X64V2 => "For older x86-64 CPUs without AVX2 support",
+            Self::Arm64 => "For Snapdragon / Windows on ARM devices",
+        }
+    }
+
+    pub fn archive_name(self) -> &'static str {
+        match self {
+            Self::X64Avx2 => "calcite-windows-x64.zip",
+            Self::X64V2 => "calcite-windows-x64-v2.zip",
+            Self::Arm64 => "calcite-windows-arm64.zip",
+        }
+    }
+
+    /// Stable always-latest archive URL on `calcitemc.com`.
+    pub fn archive_url(self) -> &'static str {
+        match self {
+            Self::X64Avx2 => "https://calcitemc.com/download/archive/calcite-windows-x64.zip",
+            Self::X64V2 => "https://calcitemc.com/download/archive/calcite-windows-x64-v2.zip",
+            Self::Arm64 => "https://calcitemc.com/download/archive/calcite-windows-arm64.zip",
+        }
+    }
+
+    /// Direct GitHub Releases URL for an explicit tag.
+    pub fn github_tag_url(self, tag: &str) -> String {
+        format!(
+            "https://github.com/ellipog/calcite/releases/download/{tag}/{}",
+            self.archive_name()
+        )
+    }
+}
+
+/// One individual nightly/maintenance build listed under a release line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CalciteReleaseBuild {
+    pub tag: String,
+    pub plugin_api: Option<String>,
+    pub protocol: Option<u64>,
+    pub commit: String,
+    pub built: String,
+    pub changes: Option<u64>,
+}
+
+/// Latest Calcite release information parsed from `https://calcitemc.com/api/releases.json`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CalciteReleaseSummary {
+    pub latest_version: String,
+    pub version: String,
+    pub kind: String,
+    pub tag: String,
+    pub plugin_api: Option<String>,
+    pub protocol: Option<u64>,
+    pub wasmtime_version: Option<String>,
+    pub commit: String,
+    pub built: String,
+    pub changes: Option<u64>,
+    pub recent_builds: Vec<CalciteReleaseBuild>,
+}
+
+impl CalciteReleaseSummary {
+    pub fn short_commit(&self) -> &str {
+        if self.commit.len() > 7 {
+            &self.commit[..7]
+        } else {
+            &self.commit
+        }
+    }
+}
+
+/// Persisted metadata for the currently installed `calcite.exe` at
+/// `<root>/calcite/calcite-meta.json`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CalciteInstallMeta {
+    pub version: String,
+    pub tag: String,
+    pub commit: String,
+    pub protocol: Option<u64>,
+    pub plugin_api: Option<String>,
+    pub built: String,
+    pub variant: CalciteArchVariant,
+    pub skipped_tag: Option<String>,
+    pub updated_at: String,
+}
+
+impl CalciteInstallMeta {
+    pub fn is_tracked(&self) -> bool {
+        !self.tag.trim().is_empty()
+    }
+
+    pub fn short_commit(&self) -> &str {
+        if self.commit.len() > 7 {
+            &self.commit[..7]
+        } else {
+            &self.commit
+        }
+    }
+}
+
+/// Parse `https://calcitemc.com/api/releases.json` using the pure-`std` JSON parser.
+pub fn parse_calcite_releases_json(json_text: &str) -> Result<CalciteReleaseSummary, String> {
+    let root = parse_json(json_text.trim())?;
+    let latest_version = root
+        .get_str("latest_version")
+        .unwrap_or_default()
+        .to_string();
+    let lines = root
+        .get_array("lines")
+        .ok_or_else(|| "Calcite releases API response is missing 'lines'.".to_string())?;
+    let first = lines
+        .first()
+        .ok_or_else(|| "Calcite releases API returned no release lines.".to_string())?;
+
+    let version = first
+        .get_str("version")
+        .filter(|v| !v.is_empty())
+        .unwrap_or(latest_version.as_str())
+        .to_string();
+    let kind = first.get_str("kind").unwrap_or("nightly").to_string();
+    let tag = first
+        .get_str("tag")
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| "Latest Calcite release entry is missing 'tag'.".to_string())?
+        .to_string();
+    let plugin_api = first.get_str("plugin_api").map(str::to_string);
+    let protocol = first.get_u64("protocol");
+    let wasmtime_version = first.get_str("wasmtime_version").map(str::to_string);
+    let commit = first.get_str("commit").unwrap_or_default().to_string();
+    let built = first.get_str("built").unwrap_or_default().to_string();
+    let changes = first.get_u64("changes");
+
+    let mut recent_builds = Vec::new();
+    if let Some(builds) = first.get_array("builds") {
+        for item in builds.iter().take(5) {
+            if let Some(b_tag) = item.get_str("tag") {
+                recent_builds.push(CalciteReleaseBuild {
+                    tag: b_tag.to_string(),
+                    plugin_api: item.get_str("plugin_api").map(str::to_string),
+                    protocol: item.get_u64("protocol"),
+                    commit: item.get_str("commit").unwrap_or_default().to_string(),
+                    built: item.get_str("built").unwrap_or_default().to_string(),
+                    changes: item.get_u64("changes"),
+                });
+            }
+        }
+    }
+
+    Ok(CalciteReleaseSummary {
+        latest_version: if latest_version.is_empty() {
+            version.clone()
+        } else {
+            latest_version
+        },
+        version,
+        kind,
+        tag,
+        plugin_api,
+        protocol,
+        wasmtime_version,
+        commit,
+        built,
+        changes,
+        recent_builds,
+    })
+}
+
+/// Fetch the latest Calcite release descriptor from `https://calcitemc.com/api/releases.json`.
+pub fn fetch_latest_calcite_release() -> Result<CalciteReleaseSummary, String> {
+    let text = fetch_text(CALCITE_RELEASES_URL, 512 * 1024)?;
+    parse_calcite_releases_json(&text)
+}
+
+/// Load `<bench>/calcite/calcite-meta.json` if present and valid.
+pub fn load_calcite_meta(layout: &BenchLayout) -> Option<CalciteInstallMeta> {
+    let text = fs::read_to_string(layout.calcite_meta_file()).ok()?;
+    let root = parse_json(text.trim()).ok()?;
+    let variant = root
+        .get_str("variant")
+        .and_then(CalciteArchVariant::from_id)
+        .unwrap_or_else(CalciteArchVariant::detect_host);
+    Some(CalciteInstallMeta {
+        version: root.get_str("version").unwrap_or_default().to_string(),
+        tag: root.get_str("tag").unwrap_or_default().to_string(),
+        commit: root.get_str("commit").unwrap_or_default().to_string(),
+        protocol: root.get_u64("protocol"),
+        plugin_api: root.get_str("plugin_api").map(str::to_string),
+        built: root.get_str("built").unwrap_or_default().to_string(),
+        variant,
+        skipped_tag: root.get_str("skipped_tag").map(str::to_string),
+        updated_at: root.get_str("updated_at").unwrap_or_default().to_string(),
+    })
+}
+
+/// Persist `<bench>/calcite/calcite-meta.json`.
+pub fn save_calcite_meta(layout: &BenchLayout, meta: &CalciteInstallMeta) -> Result<(), String> {
+    fs::create_dir_all(layout.calcite_dir()).map_err(|e| e.to_string())?;
+    let protocol_field = match meta.protocol {
+        Some(p) => format!(r#","protocol":{p}"#),
+        None => String::new(),
+    };
+    let plugin_api_field = match &meta.plugin_api {
+        Some(api) => format!(r#","plugin_api":"{}""#, json_escape(api)),
+        None => String::new(),
+    };
+    let skipped_field = match &meta.skipped_tag {
+        Some(tag) if !tag.is_empty() => format!(r#","skipped_tag":"{}""#, json_escape(tag)),
+        _ => String::new(),
+    };
+    let body = format!(
+        r#"{{"version":"{}","tag":"{}","commit":"{}","built":"{}","variant":"{}","updated_at":"{}"{protocol_field}{plugin_api_field}{skipped_field}}}"#,
+        json_escape(&meta.version),
+        json_escape(&meta.tag),
+        json_escape(&meta.commit),
+        json_escape(&meta.built),
+        json_escape(meta.variant.id()),
+        json_escape(&meta.updated_at),
+    );
+    fs::write(layout.calcite_meta_file(), body)
+        .map_err(|e| format!("Couldn't write calcite-meta.json: {e}"))
+}
+
+/// Record a release tag the user asked to skip for auto-prompts.
+pub fn set_skipped_calcite_tag(layout: &BenchLayout, tag: &str) -> Result<(), String> {
+    let mut meta = load_calcite_meta(layout).unwrap_or(CalciteInstallMeta {
+        version: String::new(),
+        tag: String::new(),
+        commit: String::new(),
+        protocol: None,
+        plugin_api: None,
+        built: String::new(),
+        variant: CalciteArchVariant::detect_host(),
+        skipped_tag: None,
+        updated_at: String::new(),
+    });
+    meta.skipped_tag = Some(tag.to_string());
+    save_calcite_meta(layout, &meta)
+}
+
+/// True when `latest` differs from the installed tag (or install has no metadata).
+pub fn is_calcite_update_available(
+    installed: Option<&CalciteInstallMeta>,
+    latest: &CalciteReleaseSummary,
+) -> bool {
+    match installed {
+        None => true,
+        Some(meta) if meta.tag.trim().is_empty() => true,
+        Some(meta) => meta.tag != latest.tag,
+    }
+}
+
+/// Verify that a downloaded archive is non-empty and begins with a ZIP signature (`PK..`).
+fn verify_zip_magic(path: &Path) -> Result<(), String> {
+    let mut file = fs::File::open(path).map_err(|e| format!("Couldn't read downloaded archive: {e}"))?;
+    let mut magic = [0u8; 4];
+    file.read_exact(&mut magic)
+        .map_err(|_| "Downloaded Calcite archive is truncated or empty.".to_string())?;
+    let valid_pk = magic == [0x50, 0x4b, 0x03, 0x04]
+        || magic == [0x50, 0x4b, 0x05, 0x06]
+        || magic == [0x50, 0x4b, 0x01, 0x02];
+    if !valid_pk {
+        return Err("Downloaded Calcite file is not a valid ZIP archive.".to_string());
+    }
+    Ok(())
+}
+
+/// The default always-latest Calcite archive URL for this host CPU.
+pub fn default_calcite_url() -> &'static str {
+    CalciteArchVariant::detect_host().archive_url()
+}
 
 /// Geyser and Floodgate download URLs (latest builds, Velocity variants).
 pub const GEYSER_URL: &str =
@@ -1315,28 +1662,65 @@ pub fn setup_bench(
 
     // ---- Calcite ----
     if !layout.calcite_exe().is_file() {
-        log_progress(on_progress, "Calcite", "Downloading calcite-windows-x64.zip…");
-        let archive = layout.downloads_dir().join("calcite-windows-x64.zip");
-        download_file(CALCITE_URL, &archive)?;
-        log_progress(on_progress, "Calcite", "Extracting…");
-        extract_zip(&archive, &layout.calcite_dir())?;
-        // The archive holds the executable inside a nested `calcite/` folder;
-        // flatten it when it landed one level down.
-        let nested = layout.calcite_dir().join("calcite").join("calcite.exe");
-        if nested.is_file() && !layout.calcite_exe().is_file() {
-            for entry in fs::read_dir(layout.calcite_dir().join("calcite"))
-                .map_err(|e| e.to_string())?
-                .flatten()
-            {
-                let dest = layout.calcite_dir().join(entry.file_name());
-                if !dest.exists() {
-                    fs::rename(entry.path(), &dest)
-                        .or_else(|_| copy_recursive(&entry.path(), &dest))
-                        .map_err(|e| e.to_string())?;
-                }
-            }
-        }
+        let variant = load_calcite_meta(layout)
+            .map(|m| m.variant)
+            .unwrap_or_else(CalciteArchVariant::detect_host);
+        log_progress(
+            on_progress,
+            "Calcite",
+            format!("Downloading {}…", variant.archive_name()),
+        );
+        let part = layout
+            .downloads_dir()
+            .join(format!("{}.part", variant.archive_name()));
+        let archive = layout.downloads_dir().join(variant.archive_name());
+        let staging = layout.downloads_dir().join("calcite-setup-staging");
+        let _ = fs::remove_file(&part);
         let _ = fs::remove_file(&archive);
+        let _ = fs::remove_dir_all(&staging);
+
+        download_file(variant.archive_url(), &part)?;
+        verify_zip_magic(&part)?;
+        fs::rename(&part, &archive).map_err(|e| e.to_string())?;
+
+        log_progress(on_progress, "Calcite", "Extracting…");
+        extract_zip(&archive, &staging)?;
+        let staged_source = resolve_staged_calcite_source(&staging)?;
+        swap_calcite_binaries(layout, &staged_source)?;
+        let _ = fs::remove_dir_all(&staging);
+        let _ = fs::remove_file(&archive);
+
+        if let Ok(release) = fetch_latest_calcite_release() {
+            let _ = save_calcite_meta(
+                layout,
+                &CalciteInstallMeta {
+                    version: release.version,
+                    tag: release.tag,
+                    commit: release.commit,
+                    protocol: release.protocol,
+                    plugin_api: release.plugin_api,
+                    built: release.built,
+                    variant,
+                    skipped_tag: None,
+                    updated_at: local_timestamp(),
+                },
+            );
+        } else {
+            let _ = save_calcite_meta(
+                layout,
+                &CalciteInstallMeta {
+                    version: String::new(),
+                    tag: String::new(),
+                    commit: String::new(),
+                    protocol: None,
+                    plugin_api: None,
+                    built: String::new(),
+                    variant,
+                    skipped_tag: None,
+                    updated_at: local_timestamp(),
+                },
+            );
+        }
     } else {
         log_progress(on_progress, "Calcite", "Already installed");
     }
@@ -1426,6 +1810,216 @@ pub fn setup_bench(
 
     log_progress(on_progress, "Done", "Bench is ready.");
     Ok(())
+}
+
+/// Summary returned after a successful world-backed Calcite update.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CalciteUpdateOutcome {
+    pub version: String,
+    pub tag: String,
+    pub variant: CalciteArchVariant,
+    pub backup_archive: Option<PathBuf>,
+}
+
+fn resolve_staged_calcite_source(staging: &Path) -> Result<PathBuf, String> {
+    if staging.join("calcite.exe").is_file() {
+        return Ok(staging.to_path_buf());
+    }
+    let nested = staging.join("calcite");
+    if nested.join("calcite.exe").is_file() {
+        return Ok(nested);
+    }
+    Err("Extracted Calcite archive does not contain calcite.exe.".to_string())
+}
+
+/// Replace `calcite.exe` cleanly from `source_dir` without overwriting the
+/// world folder, configs, logs, or metadata. Rolls back to `calcite.exe.bak`
+/// if replacement or verification fails.
+pub fn swap_calcite_binaries(layout: &BenchLayout, source_dir: &Path) -> Result<(), String> {
+    let staged_exe = source_dir.join("calcite.exe");
+    let staged_len = fs::metadata(&staged_exe)
+        .map_err(|_| "Staged calcite.exe is missing.".to_string())?
+        .len();
+    if staged_len == 0 {
+        return Err("Staged calcite.exe is empty.".to_string());
+    }
+
+    fs::create_dir_all(layout.calcite_dir()).map_err(|e| e.to_string())?;
+    let (level_name, _) = resolve_world_dir(layout);
+    let target_exe = layout.calcite_exe();
+    let backup_exe = layout.calcite_dir().join("calcite.exe.bak");
+    if backup_exe.exists() {
+        let _ = fs::remove_file(&backup_exe);
+    }
+    let had_existing = target_exe.is_file();
+    if had_existing {
+        fs::rename(&target_exe, &backup_exe).map_err(|e| {
+            format!("Couldn't lock/move existing calcite.exe (is the server still running?): {e}")
+        })?;
+    }
+
+    let swap_result = (|| -> Result<(), String> {
+        let entries = fs::read_dir(source_dir).map_err(|e| e.to_string())?;
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            let name_lower = file_name.to_string_lossy().to_ascii_lowercase();
+            let protected = name_lower == "world"
+                || name_lower == level_name.to_ascii_lowercase()
+                || matches!(
+                    name_lower.as_str(),
+                    "server.properties"
+                        | "calcite.properties"
+                        | "eula.txt"
+                        | "ops.json"
+                        | "whitelist.json"
+                        | "banned-players.json"
+                        | "banned-ips.json"
+                        | "usercache.json"
+                        | "logs"
+                        | "calcite-meta.json"
+                        | "calcite.exe.bak"
+                        | "world.pre-restore"
+                        | "world.restoring"
+                );
+            if protected {
+                continue;
+            }
+            let src = entry.path();
+            let dst = layout.calcite_dir().join(&file_name);
+            if dst.exists() {
+                if dst.is_dir() {
+                    fs::remove_dir_all(&dst).map_err(|e| e.to_string())?;
+                } else {
+                    fs::remove_file(&dst).map_err(|e| e.to_string())?;
+                }
+            }
+            fs::rename(&src, &dst)
+                .or_else(|_| copy_recursive(&src, &dst))
+                .map_err(|e| format!("Couldn't install {}: {e}", file_name.to_string_lossy()))?;
+        }
+        let installed_len = fs::metadata(&target_exe)
+            .map_err(|e| format!("Updated calcite.exe missing after swap: {e}"))?
+            .len();
+        if installed_len == 0 {
+            return Err("Updated calcite.exe is zero bytes after swap.".to_string());
+        }
+        Ok(())
+    })();
+
+    match swap_result {
+        Ok(()) => {
+            if backup_exe.exists() {
+                let _ = fs::remove_file(&backup_exe);
+            }
+            Ok(())
+        }
+        Err(err) => {
+            if target_exe.exists() {
+                let _ = fs::remove_file(&target_exe);
+            }
+            if had_existing && backup_exe.exists() {
+                let _ = fs::rename(&backup_exe, &target_exe);
+            }
+            Err(err)
+        }
+    }
+}
+
+/// Update `calcite.exe` safely:
+/// 1. Back up the world folder first (aborts if backup fails).
+/// 2. Download the selected always-latest Windows archive and verify ZIP magic bytes.
+/// 3. Stage extract into `downloads/` and atomically swap `calcite.exe` with rollback.
+/// 4. Record the installed build in `calcite-meta.json`.
+pub fn update_calcite(
+    layout: &BenchLayout,
+    release: &CalciteReleaseSummary,
+    variant: CalciteArchVariant,
+    on_progress: &mut dyn FnMut(SetupProgress),
+) -> Result<CalciteUpdateOutcome, String> {
+    fs::create_dir_all(layout.downloads_dir()).map_err(|e| e.to_string())?;
+
+    log_progress(
+        on_progress,
+        "World backup",
+        "Backing up your world before updating Calcite…",
+    );
+    let backup_archive = backup_world_for_update(layout, &release.tag)?;
+    if let Some(archive) = &backup_archive {
+        let name = archive
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("backup.zip");
+        log_progress(
+            on_progress,
+            "World backup",
+            format!("Saved backup {name}."),
+        );
+    } else {
+        log_progress(
+            on_progress,
+            "World backup",
+            "No existing world folder yet; continuing…",
+        );
+    }
+
+    let part = layout.downloads_dir().join("calcite-update.zip.part");
+    let archive = layout.downloads_dir().join("calcite-update.zip");
+    let staging = layout.downloads_dir().join("calcite-update-staging");
+    let _ = fs::remove_file(&part);
+    let _ = fs::remove_file(&archive);
+    let _ = fs::remove_dir_all(&staging);
+
+    log_progress(
+        on_progress,
+        "Downloading",
+        format!("Downloading {} ({})…", variant.archive_name(), release.tag),
+    );
+    download_file(variant.archive_url(), &part)?;
+    verify_zip_magic(&part)?;
+    fs::rename(&part, &archive).map_err(|e| e.to_string())?;
+
+    log_progress(
+        on_progress,
+        "Extracting",
+        format!("Staging {}…", variant.archive_name()),
+    );
+    extract_zip(&archive, &staging)?;
+    let staged_source = resolve_staged_calcite_source(&staging)?;
+
+    log_progress(
+        on_progress,
+        "Installing",
+        format!("Updating calcite.exe to {}…", release.tag),
+    );
+    swap_calcite_binaries(layout, &staged_source)?;
+    let _ = fs::remove_dir_all(&staging);
+    let _ = fs::remove_file(&archive);
+
+    let meta = CalciteInstallMeta {
+        version: release.version.clone(),
+        tag: release.tag.clone(),
+        commit: release.commit.clone(),
+        protocol: release.protocol,
+        plugin_api: release.plugin_api.clone(),
+        built: release.built.clone(),
+        variant,
+        skipped_tag: None,
+        updated_at: local_timestamp(),
+    };
+    save_calcite_meta(layout, &meta)?;
+
+    log_progress(
+        on_progress,
+        "Complete",
+        format!("Updated Calcite to {} ({}).", release.version, release.tag),
+    );
+
+    Ok(CalciteUpdateOutcome {
+        version: release.version.clone(),
+        tag: release.tag.clone(),
+        variant,
+        backup_archive,
+    })
 }
 
 fn random_secret() -> String {
@@ -2166,16 +2760,34 @@ pub fn dir_modified(path: &Path) -> Option<std::time::SystemTime> {
     newest
 }
 
+/// Resolve the configured world folder (`level-name` in `server.properties`,
+/// falling back safely to `"world"`).
+pub fn resolve_world_dir(layout: &BenchLayout) -> (String, PathBuf) {
+    let level_name = Properties::load(&layout.server_properties())
+        .ok()
+        .and_then(|p| p.get("level-name").map(str::to_string))
+        .map(|s| s.trim().to_string())
+        .filter(|name| {
+            !name.is_empty()
+                && !name.contains('/')
+                && !name.contains('\\')
+                && !name.contains("..")
+                && name != "."
+        })
+        .unwrap_or_else(|| "world".to_string());
+    let path = layout.calcite_dir().join(&level_name);
+    (level_name, path)
+}
+
 /// Where world backups are stored.
 pub fn backups_dir(layout: &BenchLayout) -> PathBuf {
     layout.root().join("backups")
 }
 
-/// Back up the `world` folder to `backups/world-YYYYMMDD-HHMMSS.zip`.
-/// Returns the archive path. The server can stay running (files are copied
-/// and zipped).
+/// Back up the world folder to `backups/world-YYYYMMDD-HHMMSS.zip`.
+/// Returns the archive path.
 pub fn backup_world(layout: &BenchLayout) -> Result<PathBuf, String> {
-    let world = layout.calcite_dir().join("world");
+    let (_, world) = resolve_world_dir(layout);
     if !world.is_dir() {
         return Err(format!(
             "No world folder yet at {} — start the server once to create it.",
@@ -2187,7 +2799,56 @@ pub fn backup_world(layout: &BenchLayout) -> Result<PathBuf, String> {
     let stamp = local_timestamp();
     let archive = dir.join(format!("world-{stamp}.zip"));
     zip_dir(&world, &archive)?;
+    let len = fs::metadata(&archive)
+        .map_err(|e| format!("Backup archive verification failed: {e}"))?
+        .len();
+    if len == 0 {
+        return Err("Backup archive was created empty.".to_string());
+    }
     Ok(archive)
+}
+
+/// Mandatory pre-update world backup: backs up the active world folder to
+/// `backups/world-pre-update-<tag>-<YYYYMMDD-HHMMSS>.zip`. Returns `Ok(None)`
+/// only when no world folder exists yet; returns `Err` on any backup failure so
+/// the update never runs without a verified backup.
+pub fn backup_world_for_update(
+    layout: &BenchLayout,
+    target_tag: &str,
+) -> Result<Option<PathBuf>, String> {
+    let (_, world) = resolve_world_dir(layout);
+    if !world.is_dir() {
+        return Ok(None);
+    }
+    let dir = backups_dir(layout);
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let safe_tag: String = target_tag
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(32)
+        .collect();
+    let tag_part = if safe_tag.is_empty() {
+        "latest".to_string()
+    } else {
+        safe_tag
+    };
+    let stamp = local_timestamp();
+    let archive = dir.join(format!("world-pre-update-{tag_part}-{stamp}.zip"));
+    zip_dir(&world, &archive)?;
+    let len = fs::metadata(&archive)
+        .map_err(|e| format!("Pre-update backup archive missing: {e}"))?
+        .len();
+    if len == 0 {
+        let _ = fs::remove_file(&archive);
+        return Err("Pre-update world backup produced an empty archive.".to_string());
+    }
+    Ok(Some(archive))
 }
 
 /// List world backups newest first.
@@ -2448,18 +3109,12 @@ fn count_files_with_extension(dir: &Path, extension: &str) -> usize {
 /// Inspect the world folder without parsing NBT.
 pub fn inspect_world(layout: &BenchLayout) -> WorldDetails {
     let props = Properties::load(&layout.server_properties()).ok();
-    let level_name = props
-        .as_ref()
-        .and_then(|p| p.get("level-name"))
-        .filter(|name| !name.is_empty())
-        .unwrap_or("world")
-        .to_string();
+    let (level_name, world) = resolve_world_dir(layout);
     let seed = props
         .as_ref()
         .and_then(|p| p.get("level-seed"))
         .filter(|seed| !seed.is_empty())
         .map(str::to_string);
-    let world = layout.calcite_dir().join(&level_name);
 
     if !world.is_dir() {
         return WorldDetails {
@@ -2576,7 +3231,7 @@ pub fn restore_backup(
         return Err("Stop the server before restoring a backup.".to_string());
     }
     let archive = resolve_backup(layout, backup_name)?;
-    let world = layout.calcite_dir().join("world");
+    let (level_name, world) = resolve_world_dir(layout);
     let previous = layout.calcite_dir().join("world.pre-restore");
 
     if previous.exists() {
@@ -2593,10 +3248,17 @@ pub fn restore_backup(
 
     let extracted = extract_zip(&archive, &staging);
     let result = extracted.and_then(|()| {
-        // Archives made by `backup_world` contain a top-level `world/` folder;
-        // accept either that or a flat world layout.
-        let source = staging.join("world");
-        let source = if source.is_dir() { source } else { staging.clone() };
+        // Archives made by `backup_world` contain a top-level `<level-name>/`
+        // (typically `world/`) folder; accept that or a flat world layout.
+        let level_dir = staging.join(&level_name);
+        let fallback_world = staging.join("world");
+        let source = if level_dir.is_dir() {
+            level_dir
+        } else if fallback_world.is_dir() {
+            fallback_world
+        } else {
+            staging.clone()
+        };
         if world.exists() {
             fs::remove_dir_all(&world).map_err(|e| e.to_string())?;
         }
@@ -3420,5 +4082,151 @@ mod tests {
         assert!(validate_move_destination(from, Path::new(r"C:\Calcite\bench")).is_err());
         assert!(validate_move_destination(from, Path::new(r"C:\Calcite\bench\sub")).is_err());
         assert!(validate_move_destination(from, Path::new(r"D:\CalciteServer\bench")).is_ok());
+    }
+
+    #[test]
+    fn parse_calcite_releases_json_parses_live_schema() {
+        let raw = r#"{
+            "latest_version": "26.4.1",
+            "lines": [
+                {
+                    "version": "26.4.1",
+                    "kind": "nightly",
+                    "tag": "nightly-2026-12-18.2",
+                    "plugin_api": "1.0.0",
+                    "protocol": 779,
+                    "wasmtime_version": "48.0.11",
+                    "commit": "2d74ef083844285efdf495bfd660690afc6e0766",
+                    "built": "2026-12-18T08:43:51Z",
+                    "changes": 30,
+                    "builds": [
+                        {
+                            "tag": "nightly-2026-12-18.2",
+                            "plugin_api": "1.0.0",
+                            "protocol": 779,
+                            "commit": "2d74ef083844285efdf495bfd660690afc6e0766",
+                            "built": "2026-12-18T08:43:51Z",
+                            "changes": 30
+                        }
+                    ]
+                }
+            ]
+        }"#;
+        let summary = parse_calcite_releases_json(raw).unwrap();
+        assert_eq!(summary.latest_version, "26.4.1");
+        assert_eq!(summary.version, "26.4.1");
+        assert_eq!(summary.tag, "nightly-2026-12-18.2");
+        assert_eq!(summary.protocol, Some(779));
+        assert_eq!(summary.plugin_api.as_deref(), Some("1.0.0"));
+        assert_eq!(summary.short_commit(), "2d74ef0");
+        assert_eq!(summary.changes, Some(30));
+        assert_eq!(summary.recent_builds.len(), 1);
+    }
+
+    #[test]
+    fn calcite_meta_round_trip_and_update_detection() {
+        let layout = temp_bench("calcite-meta");
+        fs::create_dir_all(layout.calcite_dir()).unwrap();
+
+        let release = CalciteReleaseSummary {
+            latest_version: "26.4.1".into(),
+            version: "26.4.1".into(),
+            kind: "nightly".into(),
+            tag: "nightly-2026-12-18.2".into(),
+            plugin_api: Some("1.0.0".into()),
+            protocol: Some(779),
+            wasmtime_version: Some("48.0.11".into()),
+            commit: "2d74ef08384".into(),
+            built: "2026-12-18T08:43:51Z".into(),
+            changes: Some(30),
+            recent_builds: Vec::new(),
+        };
+
+        assert!(is_calcite_update_available(None, &release));
+
+        let meta = CalciteInstallMeta {
+            version: "26.4.1".into(),
+            tag: "nightly-2026-12-18.2".into(),
+            commit: "2d74ef08384".into(),
+            protocol: Some(779),
+            plugin_api: Some("1.0.0".into()),
+            built: "2026-12-18T08:43:51Z".into(),
+            variant: CalciteArchVariant::X64V2,
+            skipped_tag: None,
+            updated_at: "20261218-100000".into(),
+        };
+        save_calcite_meta(&layout, &meta).unwrap();
+        let loaded = load_calcite_meta(&layout).unwrap();
+        assert_eq!(loaded, meta);
+        assert!(!is_calcite_update_available(Some(&loaded), &release));
+
+        set_skipped_calcite_tag(&layout, "nightly-2026-12-19").unwrap();
+        let loaded2 = load_calcite_meta(&layout).unwrap();
+        assert_eq!(loaded2.skipped_tag.as_deref(), Some("nightly-2026-12-19"));
+
+        let _ = fs::remove_dir_all(layout.root());
+    }
+
+    #[test]
+    fn resolve_world_dir_and_pre_update_backup_respect_level_name() {
+        let layout = temp_bench("preupdate-backup");
+        fs::create_dir_all(layout.calcite_dir()).unwrap();
+        let mut props = default_server_properties();
+        props.set("level-name", "survival");
+        props.save(&layout.server_properties()).unwrap();
+
+        let (name, path) = resolve_world_dir(&layout);
+        assert_eq!(name, "survival");
+        assert_eq!(path, layout.calcite_dir().join("survival"));
+
+        // No world folder yet -> Ok(None) rather than failing.
+        assert!(backup_world_for_update(&layout, "nightly-2026-12-18.2").unwrap().is_none());
+
+        fs::create_dir_all(path.join("region")).unwrap();
+        fs::write(path.join("level.dat"), b"world-bytes").unwrap();
+
+        let archive = backup_world_for_update(&layout, "nightly-2026-12-18.2")
+            .unwrap()
+            .expect("expected pre-update backup archive");
+        assert!(archive.is_file());
+        let fname = archive.file_name().unwrap().to_str().unwrap();
+        assert!(fname.starts_with("world-pre-update-nightly-2026-12-18.2-"));
+
+        let _ = fs::remove_dir_all(layout.root());
+    }
+
+    #[test]
+    fn swap_calcite_binaries_preserves_world_and_rolls_back_on_error() {
+        let layout = temp_bench("swap-rollback");
+        fs::create_dir_all(layout.calcite_dir().join("world")).unwrap();
+        fs::write(layout.calcite_exe(), b"OLD-EXE").unwrap();
+        fs::write(layout.calcite_dir().join("world").join("level.dat"), b"WORLD").unwrap();
+        default_server_properties().save(&layout.server_properties()).unwrap();
+
+        // Empty staged exe fails and keeps OLD-EXE intact.
+        let bad_stage = layout.downloads_dir().join("bad-stage");
+        fs::create_dir_all(&bad_stage).unwrap();
+        fs::write(bad_stage.join("calcite.exe"), b"").unwrap();
+        assert!(swap_calcite_binaries(&layout, &bad_stage).is_err());
+        assert_eq!(fs::read(layout.calcite_exe()).unwrap(), b"OLD-EXE");
+
+        // Valid staged exe swaps cleanly and keeps world + server.properties untouched.
+        let good_stage = layout.downloads_dir().join("good-stage");
+        fs::create_dir_all(&good_stage).unwrap();
+        fs::write(good_stage.join("calcite.exe"), b"NEW-EXE").unwrap();
+        fs::write(good_stage.join("server.properties"), b"SHOULD-NOT-OVERWRITE").unwrap();
+        swap_calcite_binaries(&layout, &good_stage).unwrap();
+        assert_eq!(fs::read(layout.calcite_exe()).unwrap(), b"NEW-EXE");
+        assert_eq!(
+            fs::read(layout.calcite_dir().join("world").join("level.dat")).unwrap(),
+            b"WORLD"
+        );
+        assert!(
+            fs::read_to_string(layout.server_properties())
+                .unwrap()
+                .contains("server-port=")
+        );
+
+        let _ = fs::remove_dir_all(layout.root());
     }
 }

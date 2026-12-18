@@ -5,7 +5,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use calcite_server::backend;
+use calcite_server::backend::{self, CalciteArchVariant};
 use calcite_server::bench::{BenchState, Phase, PlayerAction, TunnelPhase};
 use calcite_server::metrics::MetricsHistory;
 use calcite_server::playit_ipc::{PlayitTunnel, TunnelKind};
@@ -361,6 +361,8 @@ struct CalciteApp {
     // Config form.
     config_section: ConfigSectionFilter,
     config_controls: Vec<ConfigControl>,
+    update_variant: CalciteArchVariant,
+    update_restart_after: bool,
     saved_note: Option<String>,
     dismissed_error: Option<String>,
     _subscriptions: Vec<Subscription>,
@@ -369,7 +371,15 @@ struct CalciteApp {
 
 impl CalciteApp {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let state = BenchState::new(backend::BenchLayout::load_or_default());
+        let mut state = BenchState::new(backend::BenchLayout::load_or_default());
+        let update_variant = state
+            .calcite_meta
+            .as_ref()
+            .map(|m| m.variant)
+            .unwrap_or_else(CalciteArchVariant::detect_host);
+        if state.layout.calcite_exe().is_file() {
+            state.check_calcite_update(true);
+        }
         let app_icon = Arc::new(Image::from_bytes(
             ImageFormat::Png,
             include_bytes!("../assets/app-icon.png").to_vec(),
@@ -481,6 +491,8 @@ impl CalciteApp {
             log_wrap: true,
             config_section: ConfigSectionFilter::All,
             config_controls,
+            update_variant,
+            update_restart_after: true,
             saved_note: None,
             dismissed_error: None,
             _subscriptions: subscriptions,
@@ -1166,6 +1178,504 @@ impl CalciteApp {
         });
     }
 
+    fn on_open_calcite_update_dialog(
+        &mut self,
+        _: &ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.calcite_latest.is_none()
+            && !self.state.calcite_update_checking
+            && !self.state.calcite_updating
+        {
+            self.state.check_calcite_update(false);
+        }
+        self.open_calcite_update_dialog(window, cx);
+        cx.notify();
+    }
+
+    fn open_calcite_update_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(meta) = &self.state.calcite_meta {
+            self.update_variant = meta.variant;
+        }
+        let view = cx.entity().clone();
+
+        window.open_dialog(cx, move |dialog, _, app| {
+            let snap = view.read(app);
+            let calcite_installed = snap.state.layout.calcite_exe().is_file();
+            let installed_meta = snap.state.calcite_meta.clone();
+            let latest = snap.state.calcite_latest.clone();
+            let checking = snap.state.calcite_update_checking;
+            let updating = snap.state.calcite_updating;
+            let update_step = snap.state.calcite_update_step.clone();
+            let update_detail = snap.state.calcite_update_detail.clone();
+            let update_error = snap.state.calcite_update_error.clone();
+            let last_backup = snap.state.last_update_backup.clone();
+            let running = snap.state.phase.is_running();
+            let online_players = snap.state.players_online.len();
+            let bench_busy = snap.state.phase.is_busy() || snap.state.moving;
+            let selected_variant = snap.update_variant;
+            let restart_after = snap.update_restart_after;
+            let update_available = snap.state.is_calcite_update_available();
+            let host_detected = CalciteArchVariant::detect_host();
+
+            let installed_version_line = if !calcite_installed {
+                "Not installed".to_string()
+            } else if let Some(meta) = &installed_meta {
+                if !meta.tag.is_empty() {
+                    let mut line = format!("{} ({})", meta.version, meta.tag);
+                    if !meta.short_commit().is_empty() {
+                        line.push_str(&format!(" · {}", meta.short_commit()));
+                    }
+                    line
+                } else {
+                    "Legacy / untracked build".to_string()
+                }
+            } else {
+                "Legacy / untracked build".to_string()
+            };
+
+            let (status_badge_text, status_badge_color) = if updating {
+                ("Updating…", app.theme().info)
+            } else if checking {
+                ("Checking…", app.theme().info)
+            } else if !calcite_installed {
+                ("Not set up", app.theme().warning)
+            } else if update_available {
+                ("Update available", app.theme().warning)
+            } else if latest.is_some() {
+                ("Up to date", app.theme().success)
+            } else {
+                ("Not checked", app.theme().muted_foreground)
+            };
+
+            let mut body = v_flex()
+                .w_full()
+                .min_w_0()
+                .gap_3()
+                .child(
+                    v_flex()
+                        .w_full()
+                        .min_w_0()
+                        .gap_2()
+                        .p_3()
+                        .rounded(app.theme().radius)
+                        .border_1()
+                        .border_color(app.theme().border)
+                        .bg(app.theme().muted)
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .min_w_0()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(app.theme().muted_foreground)
+                                        .child("RELEASE STATUS"),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .px_2()
+                                                .py_0p5()
+                                                .rounded(app.theme().radius_full())
+                                                .bg(status_badge_color.opacity(0.16))
+                                                .text_color(status_badge_color)
+                                                .text_xs()
+                                                .font_medium()
+                                                .child(status_badge_text),
+                                        )
+                                        .child({
+                                            let view_check = view.clone();
+                                            Button::new("calcite-update-recheck")
+                                                .label(if checking { "Checking…" } else { "Check again" })
+                                                .icon(IconName::RefreshCw)
+                                                .ghost()
+                                                .xsmall()
+                                                .disabled(checking || updating)
+                                                .on_click(move |_, _, cx| {
+                                                    let _ = view_check.update(cx, |this, cx| {
+                                                        this.state.check_calcite_update(false);
+                                                        cx.notify();
+                                                    });
+                                                })
+                                        }),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .min_w_0()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(app.theme().muted_foreground)
+                                        .child("Installed"),
+                                )
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_family(app.theme().mono_font_family.clone())
+                                        .text_xs()
+                                        .child(installed_version_line),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .min_w_0()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(app.theme().muted_foreground)
+                                        .child("Latest (calcitemc.com)"),
+                                )
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_family(app.theme().mono_font_family.clone())
+                                        .text_xs()
+                                        .text_color(if update_available {
+                                            app.theme().success
+                                        } else {
+                                            app.theme().foreground
+                                        })
+                                        .child(match &latest {
+                                            Some(rel) => format!(
+                                                "{} ({}) · {}",
+                                                rel.version,
+                                                rel.tag,
+                                                rel.short_commit()
+                                            ),
+                                            None if checking => "Checking calcitemc.com…".to_string(),
+                                            None => "Unavailable".to_string(),
+                                        }),
+                                ),
+                        )
+                        .when_some(latest.as_ref(), |col, rel| {
+                            let mut meta_parts = Vec::new();
+                            if let Some(proto) = rel.protocol {
+                                meta_parts.push(format!("Protocol {proto}"));
+                            }
+                            if let Some(api) = &rel.plugin_api {
+                                meta_parts.push(format!("Plugin API {api}"));
+                            }
+                            if let Some(changes) = rel.changes {
+                                meta_parts.push(format!("{changes} changes"));
+                            }
+                            if !rel.built.is_empty() {
+                                meta_parts.push(format!("Built {}", rel.built));
+                            }
+                            col.when(!meta_parts.is_empty(), |inner| {
+                                inner.child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .whitespace_normal()
+                                        .text_xs()
+                                        .text_color(app.theme().muted_foreground)
+                                        .child(meta_parts.join(" · ")),
+                                )
+                            })
+                        }),
+                )
+                .child(
+                    v_flex()
+                        .w_full()
+                        .min_w_0()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(app.theme().muted_foreground)
+                                .child("WINDOWS ARCHIVE BUILD"),
+                        )
+                        .children(CalciteArchVariant::ALL.into_iter().map(|variant| {
+                            let active = variant == selected_variant;
+                            let is_detected = variant == host_detected;
+                            let view_pick = view.clone();
+                            let border_col = if active {
+                                app.theme().primary
+                            } else {
+                                app.theme().border
+                            };
+                            let bg_col = if active {
+                                app.theme().primary.opacity(0.08)
+                            } else {
+                                app.theme().group_box
+                            };
+                            Button::new(format!("calcite-variant-{}", variant.id()))
+                                .ghost()
+                                .w_full()
+                                .disabled(updating)
+                                .child(
+                                    v_flex()
+                                        .w_full()
+                                        .min_w_0()
+                                        .items_start()
+                                        .gap_0p5()
+                                        .p_2()
+                                        .rounded(app.theme().radius)
+                                        .border_1()
+                                        .border_color(border_col)
+                                        .bg(bg_col)
+                                        .child(
+                                            h_flex()
+                                                .w_full()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_semibold()
+                                                        .child(variant.label()),
+                                                )
+                                                .when(is_detected, |row| {
+                                                    row.child(
+                                                        div()
+                                                            .px_1p5()
+                                                            .py_0p5()
+                                                            .rounded(app.theme().radius_full())
+                                                            .bg(app.theme().info.opacity(0.16))
+                                                            .text_color(app.theme().info)
+                                                            .text_xs()
+                                                            .child("Detected"),
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(app.theme().muted_foreground)
+                                                .whitespace_normal()
+                                                .child(variant.hint()),
+                                        ),
+                                )
+                                .on_click(move |_, _, cx| {
+                                    let _ = view_pick.update(cx, |this, cx| {
+                                        this.update_variant = variant;
+                                        cx.notify();
+                                    });
+                                })
+                        })),
+                )
+                .child(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .gap_2()
+                        .items_start()
+                        .px_3()
+                        .py_2()
+                        .rounded(app.theme().radius)
+                        .border_1()
+                        .border_color(app.theme().info.opacity(0.35))
+                        .bg(app.theme().info.opacity(0.08))
+                        .child(Icon::new(IconName::Info).text_color(app.theme().info))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .whitespace_normal()
+                                .text_xs()
+                                .child(
+                                    "Your world is always backed up to backups/ before replacing calcite.exe. Configs, player lists, and logs stay untouched.",
+                                ),
+                        ),
+                );
+
+            if running && !updating {
+                let view_restart = view.clone();
+                body = body.child(
+                    v_flex()
+                        .w_full()
+                        .min_w_0()
+                        .gap_2()
+                        .p_3()
+                        .rounded(app.theme().radius)
+                        .border_1()
+                        .border_color(app.theme().warning.opacity(0.35))
+                        .bg(app.theme().warning.opacity(0.08))
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .min_w_0()
+                                .gap_2()
+                                .items_start()
+                                .child(
+                                    Icon::new(IconName::TriangleAlert)
+                                        .text_color(app.theme().warning),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .whitespace_normal()
+                                        .text_xs()
+                                        .child(if online_players > 0 {
+                                            format!(
+                                                "Server is running with {online_players} player(s) online. Updating will stop Calcite cleanly, back up the world, and replace calcite.exe."
+                                            )
+                                        } else {
+                                            "Server is currently running. Updating will stop Calcite cleanly before backing up the world and replacing calcite.exe.".to_string()
+                                        }),
+                                ),
+                        )
+                        .child(
+                            Switch::new("calcite-update-restart")
+                                .small()
+                                .label("Restart server after update finishes")
+                                .checked(restart_after)
+                                .on_change(move |&checked, _, cx| {
+                                    let _ = view_restart.update(cx, |this, cx| {
+                                        this.update_restart_after = checked;
+                                        cx.notify();
+                                    });
+                                }),
+                        ),
+                );
+            }
+
+            if updating {
+                body = body.child(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .gap_2()
+                        .items_center()
+                        .px_3()
+                        .py_2()
+                        .rounded(app.theme().radius)
+                        .border_1()
+                        .border_color(app.theme().info.opacity(0.4))
+                        .bg(app.theme().info.opacity(0.10))
+                        .child(Icon::new(IconName::LoaderCircle).text_color(app.theme().info))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .whitespace_normal()
+                                .text_xs()
+                                .child(format!("{update_step}: {update_detail}")),
+                        ),
+                );
+            } else if let Some(backup_name) = last_backup {
+                if !update_available {
+                    body = body.child(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .gap_2()
+                            .items_center()
+                            .px_3()
+                            .py_2()
+                            .rounded(app.theme().radius)
+                            .border_1()
+                            .border_color(app.theme().success.opacity(0.4))
+                            .bg(app.theme().success.opacity(0.10))
+                            .child(Icon::new(IconName::CircleCheck).text_color(app.theme().success))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .whitespace_normal()
+                                    .text_xs()
+                                    .child(format!(
+                                        "Update succeeded. Pre-update backup saved: {backup_name}"
+                                    )),
+                            ),
+                    );
+                }
+            }
+
+            if let Some(err) = update_error {
+                body = body.child(Alert::error("calcite-update-error", err).small());
+            }
+
+            let skip_tag = latest
+                .as_ref()
+                .filter(|_| update_available)
+                .map(|r| r.tag.clone());
+            let view_skip = view.clone();
+            let view_run = view.clone();
+            let can_update = calcite_installed
+                && latest.is_some()
+                && !updating
+                && !checking
+                && !bench_busy;
+
+            let mut footer = DialogFooter::new();
+            if let Some(tag_to_skip) = skip_tag {
+                if !updating {
+                    footer = footer.child(
+                        Button::new("calcite-update-skip")
+                            .label("Skip this build")
+                            .ghost()
+                            .on_click(move |_, window, cx| {
+                                let _ = view_skip.update(cx, |this, cx| {
+                                    this.state.skip_calcite_tag(&tag_to_skip);
+                                    cx.notify();
+                                });
+                                window.close_dialog(cx);
+                            }),
+                    );
+                }
+            }
+            footer = footer
+                .child(
+                    Button::new("calcite-update-close")
+                        .label("Close")
+                        .ghost()
+                        .disabled(updating)
+                        .on_click(|_, window: &mut Window, cx: &mut App| {
+                            window.close_dialog(cx);
+                        }),
+                )
+                .child(
+                    Button::new("calcite-update-confirm")
+                        .label(if updating {
+                            "Updating…"
+                        } else if update_available {
+                            "Back up world & update"
+                        } else {
+                            "Back up world & reinstall"
+                        })
+                        .primary()
+                        .disabled(!can_update)
+                        .on_click(move |_, _, cx| {
+                            let _ = view_run.update(cx, |this, cx| {
+                                this.state
+                                    .update_calcite(selected_variant, restart_after);
+                                cx.notify();
+                            });
+                        }),
+                );
+
+            dialog
+                .centered()
+                .width(px(540.0))
+                .close_button(!updating)
+                .title("Calcite Server Update")
+                .child(body)
+                .footer(footer)
+        });
+    }
+
     /// Open the Playit.gg setup guide dialog with proper text wrapping.
     fn on_playit_guide(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
         let tunnel = self.state.tunnel_phase;
@@ -1756,6 +2266,9 @@ impl Render for CalciteApp {
         if self.state.take_config_reloaded() {
             self.config_controls = build_config_controls(&self.state, window, cx);
         }
+        if self.state.take_pending_update_dialog() {
+            self.open_calcite_update_dialog(window, cx);
+        }
         let content = self.render_page(cx);
         let active_error = self
             .state
@@ -1781,6 +2294,9 @@ impl Render for CalciteApp {
                     })
                     .when(self.state.is_setting_up(), |root| {
                         root.child(self.render_setup_progress(cx))
+                    })
+                    .when(self.state.calcite_updating, |root| {
+                        root.child(self.render_update_progress(cx))
                     })
                     .when(
                         !self
@@ -1895,10 +2411,19 @@ impl CalciteApp {
                                         .truncate()
                                         .text_xs()
                                         .text_color(cx.theme().muted_foreground)
-                                        .child(if self.state.proxy_stack_enabled {
-                                            "Calcite 26.3 · Velocity"
-                                        } else {
-                                            "Calcite 26.3 · Direct"
+                                        .child({
+                                            let ver = self
+                                                .state
+                                                .calcite_meta
+                                                .as_ref()
+                                                .map(|m| m.version.as_str())
+                                                .filter(|v| !v.is_empty());
+                                            match (ver, self.state.proxy_stack_enabled) {
+                                                (Some(v), true) => format!("Calcite {v} · Velocity"),
+                                                (Some(v), false) => format!("Calcite {v} · Direct"),
+                                                (None, true) => "Calcite · Velocity".to_string(),
+                                                (None, false) => "Calcite · Direct".to_string(),
+                                            }
                                         }),
                                 ),
                         ),
@@ -2127,10 +2652,16 @@ impl CalciteApp {
             Phase::Failed => ("Failed", cx.theme().danger),
             Phase::SettingUp | Phase::Starting | Phase::Stopping => ("Working…", cx.theme().info),
         };
-        let busy = phase.is_busy() || self.state.moving;
+        let busy = phase.is_busy() || self.state.moving || self.state.calcite_updating;
         let proxy_enabled = self.state.proxy_stack_enabled;
         let ready = self.state.layout.is_ready_for_mode(proxy_enabled);
         let running = phase.is_running();
+        let update_available = self.state.is_calcite_update_available();
+        let latest_version = self
+            .state
+            .calcite_latest
+            .as_ref()
+            .map(|r| r.version.clone());
         let bind = if proxy_enabled {
             self.state
                 .velocity
@@ -2185,6 +2716,28 @@ impl CalciteApp {
                                 this.copy_text("server address", bind.clone(), window, cx);
                             })),
                     )
+                    .when(update_available || self.state.calcite_updating, |row| {
+                        let label = if self.state.calcite_updating {
+                            "Updating…".to_string()
+                        } else if let Some(ver) = &latest_version {
+                            format!("Update {ver}")
+                        } else {
+                            "Update available".to_string()
+                        };
+                        row.child(
+                            Button::new("header-calcite-update")
+                                .warning()
+                                .xsmall()
+                                .icon(if self.state.calcite_updating {
+                                    IconName::LoaderCircle
+                                } else {
+                                    IconName::ArrowDown
+                                })
+                                .label(label)
+                                .tooltip("Back up world & update Calcite")
+                                .on_click(cx.listener(Self::on_open_calcite_update_dialog)),
+                        )
+                    })
                     .when(lag_count > 0, |row| {
                         row.child(
                             Button::new("header-lag-jump")
@@ -2310,6 +2863,20 @@ impl CalciteApp {
             Alert::info(
                 "setup-progress-banner",
                 format!("{}: {}", self.state.setup_step, self.state.setup_detail),
+            )
+            .small()
+            .icon(IconName::LoaderCircle),
+        )
+    }
+
+    fn render_update_progress(&mut self, _cx: &mut Context<Self>) -> impl IntoElement {
+        div().w_full().min_w_0().px_5().pt_3().child(
+            Alert::info(
+                "calcite-update-banner",
+                format!(
+                    "Calcite Update — {}: {}",
+                    self.state.calcite_update_step, self.state.calcite_update_detail
+                ),
             )
             .small()
             .icon(IconName::LoaderCircle),
@@ -2774,6 +3341,37 @@ impl CalciteApp {
                                     .child(
                                         h_flex()
                                             .gap_2()
+                                            .child({
+                                                let update_avail =
+                                                    self.state.is_calcite_update_available();
+                                                let label = if self.state.calcite_updating {
+                                                    "Updating…".to_string()
+                                                } else if update_avail {
+                                                    match &self.state.calcite_latest {
+                                                        Some(r) => format!("Update {}…", r.version),
+                                                        None => "Update Calcite…".to_string(),
+                                                    }
+                                                } else {
+                                                    "Updates…".to_string()
+                                                };
+                                                let mut btn = Button::new("components-update")
+                                                    .label(label)
+                                                    .icon(IconName::ArrowDown)
+                                                    .xsmall()
+                                                    .disabled(
+                                                        self.state.phase.is_busy()
+                                                            || self.state.moving,
+                                                    )
+                                                    .on_click(cx.listener(
+                                                        Self::on_open_calcite_update_dialog,
+                                                    ));
+                                                if update_avail {
+                                                    btn = btn.warning();
+                                                } else {
+                                                    btn = btn.ghost();
+                                                }
+                                                btn
+                                            })
                                             .child(
                                                 Button::new("components-move")
                                                     .label("Move drive…")
