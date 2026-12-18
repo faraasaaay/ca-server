@@ -12,8 +12,9 @@ use std::thread;
 
 use crate::backend::{
     self, BackupEntry, BenchComponent, BenchLayout, CachedPlayer, CalciteArchVariant,
-    CalciteInstallMeta, CalciteReleaseSummary, CalciteUpdateOutcome, OnlinePlayer,
-    PlayitSecretSource, Properties, RunningBench, RunningPlayit, VelocityConfig, WorldDetails,
+    CalciteInstallMeta, CalciteReleaseLine, CalciteReleaseSummary, CalciteUpdateOutcome,
+    OnlinePlayer, PlayitSecretSource, Properties, RunningBench, RunningPlayit, VelocityConfig,
+    WorldDetails,
 };
 use crate::metrics::{MetricsHistory, MetricsSampler, SysMetrics};
 use crate::playit_ipc::{ClientRequest, PlayitLifecycle, PlayitSnapshot};
@@ -755,11 +756,19 @@ impl BenchState {
                                 self.calcite_meta.as_ref(),
                                 &release,
                             );
+                            let preferred = self
+                                .calcite_meta
+                                .as_ref()
+                                .and_then(|m| m.target_version.as_deref());
+                            let target_tag = release
+                                .resolve_target_line(preferred)
+                                .map(|l| l.tag.as_str());
                             let skipped = self
                                 .calcite_meta
                                 .as_ref()
                                 .and_then(|m| m.skipped_tag.as_deref())
-                                == Some(release.tag.as_str());
+                                .zip(target_tag)
+                                .is_some_and(|(s, t)| s == t);
                             self.calcite_latest = Some(release);
                             self.calcite_update_error = None;
                             if auto_prompt
@@ -870,6 +879,31 @@ impl BenchState {
             .is_some_and(|latest| backend::is_calcite_update_available(self.calcite_meta.as_ref(), latest))
     }
 
+    pub fn target_calcite_version(&self) -> Option<&str> {
+        self.calcite_meta
+            .as_ref()
+            .and_then(|m| m.target_version.as_deref())
+    }
+
+    pub fn target_calcite_line(&self) -> Option<&CalciteReleaseLine> {
+        self.calcite_latest
+            .as_ref()
+            .and_then(|r| r.resolve_target_line(self.target_calcite_version()))
+    }
+
+    pub fn set_target_calcite_version(&mut self, version: Option<&str>) -> Result<(), String> {
+        let meta = backend::set_target_calcite_version(&self.layout, version)?;
+        self.calcite_meta = Some(meta);
+        self.calcite_update_error = None;
+        Ok(())
+    }
+
+    pub fn set_calcite_variant(&mut self, variant: CalciteArchVariant) -> Result<(), String> {
+        let meta = backend::set_calcite_variant(&self.layout, variant)?;
+        self.calcite_meta = Some(meta);
+        Ok(())
+    }
+
     pub fn take_pending_update_dialog(&mut self) -> bool {
         std::mem::take(&mut self.pending_update_dialog)
     }
@@ -933,6 +967,7 @@ impl BenchState {
         }
 
         let layout = self.layout.clone();
+        let preferred_version = self.target_calcite_version().map(str::to_string);
         let proxy_enabled = self.proxy_stack_enabled;
         let sender = self.sender.clone();
         let bench = Arc::clone(&self.bench);
@@ -950,9 +985,15 @@ impl BenchState {
                 }
             }
 
-            let update_res = backend::update_calcite(&layout, &release, variant, &mut |progress| {
-                let _ = sender.send(LifecycleMessage::CalciteUpdateProgress(progress));
-            });
+            let update_res = backend::update_calcite(
+                &layout,
+                &release,
+                preferred_version.as_deref(),
+                variant,
+                &mut |progress| {
+                    let _ = sender.send(LifecycleMessage::CalciteUpdateProgress(progress));
+                },
+            );
 
             let result = match update_res {
                 Ok(outcome) => {

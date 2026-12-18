@@ -344,6 +344,7 @@ struct CalciteApp {
     import_input: Entity<InputState>,
     move_dest_input: Entity<InputState>,
     playit_secret_input: Entity<InputState>,
+    calcite_version_input: Entity<InputState>,
     playit_show_secret_editor: bool,
     playit_show_log: bool,
     player_name_input: Entity<InputState>,
@@ -424,6 +425,16 @@ impl CalciteApp {
             "Paste Playit.gg secret key from playit.gg/manage/agents…",
             String::new(),
         );
+        let initial_target_ver = state
+            .target_calcite_version()
+            .unwrap_or_default()
+            .to_string();
+        let calcite_version_input = make_input(
+            window,
+            cx,
+            "latest (or pin e.g. 26.3, 26.4)",
+            initial_target_ver,
+        );
         let player_name_input = make_input(window, cx, "Player name…", String::new());
         let player_search_input = make_input(window, cx, "Filter players…", String::new());
         let console_search_input = make_input(window, cx, "Filter output…", String::new());
@@ -476,6 +487,7 @@ impl CalciteApp {
             import_input,
             move_dest_input,
             playit_secret_input,
+            calcite_version_input,
             playit_show_secret_editor: false,
             playit_show_log: false,
             player_name_input,
@@ -1178,6 +1190,34 @@ impl CalciteApp {
         });
     }
 
+    fn apply_calcite_target_version(
+        &mut self,
+        version: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let normalized = version
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("latest"));
+        match self.state.set_target_calcite_version(normalized) {
+            Ok(()) => {
+                let text = normalized.unwrap_or_default().to_string();
+                self.calcite_version_input.update(cx, |s, cx| {
+                    s.set_value(text, window, cx);
+                });
+                let msg = match normalized {
+                    Some(ver) => format!("Calcite update version set to {ver}."),
+                    None => "Calcite update version set to Latest (auto).".to_string(),
+                };
+                window.push_notification(Notification::success(msg), cx);
+            }
+            Err(err) => {
+                window.push_notification(Notification::error(err), cx);
+            }
+        }
+        cx.notify();
+    }
+
     fn on_open_calcite_update_dialog(
         &mut self,
         _: &ClickEvent,
@@ -1205,6 +1245,8 @@ impl CalciteApp {
             let calcite_installed = snap.state.layout.calcite_exe().is_file();
             let installed_meta = snap.state.calcite_meta.clone();
             let latest = snap.state.calcite_latest.clone();
+            let target_version = snap.state.target_calcite_version().map(str::to_string);
+            let target_line = snap.state.target_calcite_line().cloned();
             let checking = snap.state.calcite_update_checking;
             let updating = snap.state.calcite_updating;
             let update_step = snap.state.calcite_update_step.clone();
@@ -1218,6 +1260,12 @@ impl CalciteApp {
             let restart_after = snap.update_restart_after;
             let update_available = snap.state.is_calcite_update_available();
             let host_detected = CalciteArchVariant::detect_host();
+            let pinned_missing = target_version.is_some() && latest.is_some() && target_line.is_none();
+
+            let track_label = match &target_version {
+                Some(ver) => format!("Pinned {ver}"),
+                None => "Latest (auto)".to_string(),
+            };
 
             let installed_version_line = if !calcite_installed {
                 "Not installed".to_string()
@@ -1241,13 +1289,58 @@ impl CalciteApp {
                 ("Checking…", app.theme().info)
             } else if !calcite_installed {
                 ("Not set up", app.theme().warning)
+            } else if pinned_missing {
+                ("Version not found", app.theme().danger)
             } else if update_available {
                 ("Update available", app.theme().warning)
-            } else if latest.is_some() {
+            } else if target_line.is_some() {
                 ("Up to date", app.theme().success)
             } else {
                 ("Not checked", app.theme().muted_foreground)
             };
+
+            let mut version_buttons = h_flex().w_full().flex_wrap().gap_1p5().items_center();
+            {
+                let view_latest = view.clone();
+                let mut b = Button::new("dlg-calcite-ver-latest")
+                    .label("Latest (auto)")
+                    .xsmall()
+                    .disabled(updating || checking)
+                    .on_click(move |_, window, cx| {
+                        let _ = view_latest.update(cx, |this, cx| {
+                            this.apply_calcite_target_version(None, window, cx);
+                        });
+                    });
+                b = if target_version.is_none() {
+                    b.primary()
+                } else {
+                    b.outline()
+                };
+                version_buttons = version_buttons.child(b);
+            }
+            if let Some(rel) = &latest {
+                for line in &rel.lines {
+                    let ver = line.version.clone();
+                    let active = target_version.as_deref() == Some(ver.as_str());
+                    let view_ver = view.clone();
+                    let ver_click = ver.clone();
+                    let mut b = Button::new(format!("dlg-calcite-ver-{ver}"))
+                        .label(format!("{} ({})", line.version, line.kind))
+                        .xsmall()
+                        .disabled(updating || checking)
+                        .on_click(move |_, window, cx| {
+                            let _ = view_ver.update(cx, |this, cx| {
+                                this.apply_calcite_target_version(
+                                    Some(&ver_click),
+                                    window,
+                                    cx,
+                                );
+                            });
+                        });
+                    b = if active { b.primary() } else { b.outline() };
+                    version_buttons = version_buttons.child(b);
+                }
+            }
 
             let mut body = v_flex()
                 .w_full()
@@ -1340,7 +1433,7 @@ impl CalciteApp {
                                     div()
                                         .text_xs()
                                         .text_color(app.theme().muted_foreground)
-                                        .child("Latest (calcitemc.com)"),
+                                        .child(format!("Target ({track_label})")),
                                 )
                                 .child(
                                     div()
@@ -1348,36 +1441,43 @@ impl CalciteApp {
                                         .truncate()
                                         .font_family(app.theme().mono_font_family.clone())
                                         .text_xs()
-                                        .text_color(if update_available {
+                                        .text_color(if pinned_missing {
+                                            app.theme().danger
+                                        } else if update_available {
                                             app.theme().success
                                         } else {
                                             app.theme().foreground
                                         })
-                                        .child(match &latest {
-                                            Some(rel) => format!(
+                                        .child(match &target_line {
+                                            Some(line) => format!(
                                                 "{} ({}) · {}",
-                                                rel.version,
-                                                rel.tag,
-                                                rel.short_commit()
+                                                line.version,
+                                                line.tag,
+                                                line.short_commit()
                                             ),
                                             None if checking => "Checking calcitemc.com…".to_string(),
+                                            None if pinned_missing => format!(
+                                                "Version '{}' not found in releases.json",
+                                                target_version.as_deref().unwrap_or("")
+                                            ),
                                             None => "Unavailable".to_string(),
                                         }),
                                 ),
                         )
-                        .when_some(latest.as_ref(), |col, rel| {
+                        .child(version_buttons)
+                        .when_some(target_line.as_ref(), |col, line| {
                             let mut meta_parts = Vec::new();
-                            if let Some(proto) = rel.protocol {
+                            if let Some(proto) = line.protocol {
                                 meta_parts.push(format!("Protocol {proto}"));
                             }
-                            if let Some(api) = &rel.plugin_api {
+                            if let Some(api) = &line.plugin_api {
                                 meta_parts.push(format!("Plugin API {api}"));
                             }
-                            if let Some(changes) = rel.changes {
+                            if let Some(changes) = line.changes {
                                 meta_parts.push(format!("{changes} changes"));
                             }
-                            if !rel.built.is_empty() {
-                                meta_parts.push(format!("Built {}", rel.built));
+                            if !line.built.is_empty() {
+                                meta_parts.push(format!("Built {}", line.built));
                             }
                             col.when(!meta_parts.is_empty(), |inner| {
                                 inner.child(
@@ -1607,14 +1707,14 @@ impl CalciteApp {
                 body = body.child(Alert::error("calcite-update-error", err).small());
             }
 
-            let skip_tag = latest
+            let skip_tag = target_line
                 .as_ref()
                 .filter(|_| update_available)
                 .map(|r| r.tag.clone());
             let view_skip = view.clone();
             let view_run = view.clone();
             let can_update = calcite_installed
-                && latest.is_some()
+                && target_line.is_some()
                 && !updating
                 && !checking
                 && !bench_busy;
@@ -2659,9 +2759,8 @@ impl CalciteApp {
         let update_available = self.state.is_calcite_update_available();
         let latest_version = self
             .state
-            .calcite_latest
-            .as_ref()
-            .map(|r| r.version.clone());
+            .target_calcite_line()
+            .map(|l| l.version.clone());
         let bind = if proxy_enabled {
             self.state
                 .velocity
@@ -3347,7 +3446,7 @@ impl CalciteApp {
                                                 let label = if self.state.calcite_updating {
                                                     "Updating…".to_string()
                                                 } else if update_avail {
-                                                    match &self.state.calcite_latest {
+                                                    match self.state.target_calcite_line() {
                                                         Some(r) => format!("Update {}…", r.version),
                                                         None => "Update Calcite…".to_string(),
                                                     }
@@ -5660,6 +5759,12 @@ impl CalciteApp {
             || "appearance theme dark light density zoom scale console wrap autoscroll"
                 .contains(&search));
 
+        let show_calcite_updates = matches!(
+            active_filter,
+            ConfigSectionFilter::All | ConfigSectionFilter::Calcite | ConfigSectionFilter::Appearance
+        ) && (search.is_empty()
+            || "calcite version update channel track 26.3 26.4 latest nightly".contains(&search));
+
         let lobby = prop_or_velocity(&self.state, "velocity-lobby");
         let server_port = prop_or_velocity(&self.state, "server-port");
         let port_mismatch = backend::lobby_port_mismatch(&lobby, &server_port);
@@ -5701,6 +5806,9 @@ impl CalciteApp {
             );
         }
 
+        if show_calcite_updates {
+            scroll_body = scroll_body.child(self.render_calcite_update_settings_section(cx));
+        }
         if show_appearance {
             scroll_body = scroll_body.child(self.render_storage_location_section(cx));
             scroll_body = scroll_body.child(self.render_appearance_section(cx));
@@ -5870,6 +5978,229 @@ impl CalciteApp {
                     .overflow_y_scrollbar()
                     .pr_2()
                     .child(scroll_body),
+            )
+    }
+
+    fn render_calcite_update_settings_section(&self, cx: &Context<Self>) -> impl IntoElement {
+        let installed_meta = self.state.calcite_meta.as_ref();
+        let latest = self.state.calcite_latest.as_ref();
+        let target_version = self.state.target_calcite_version().map(str::to_string);
+        let target_line = self.state.target_calcite_line();
+        let checking = self.state.calcite_update_checking;
+        let updating = self.state.calcite_updating;
+        let variant = installed_meta
+            .map(|m| m.variant)
+            .unwrap_or(self.update_variant);
+        let update_avail = self.state.is_calcite_update_available();
+
+        let installed_text = if !self.state.layout.calcite_exe().is_file() {
+            "Not installed".to_string()
+        } else if let Some(meta) = installed_meta {
+            if !meta.tag.is_empty() {
+                format!("{} ({})", meta.version, meta.tag)
+            } else {
+                "Legacy / untracked build".to_string()
+            }
+        } else {
+            "Legacy / untracked build".to_string()
+        };
+
+        let resolved_summary = match (&target_version, target_line, latest) {
+            (None, Some(line), _) => {
+                format!("Latest (auto) -> {} (tag: {})", line.version, line.tag)
+            }
+            (Some(ver), Some(line), _) => {
+                format!("Pinned to {} -> tag {}", ver, line.tag)
+            }
+            (Some(ver), None, Some(_)) => {
+                format!("Pinned to '{ver}' (not listed in releases.json)")
+            }
+            (Some(ver), None, None) => {
+                format!("Pinned to {ver} (click Check releases to resolve tag)")
+            }
+            (None, None, _) => "Latest (auto) — click Check releases".to_string(),
+        };
+
+        let download_preview = match (target_line, latest) {
+            (Some(line), Some(rel)) => rel.download_url_for(line, variant),
+            _ => variant.archive_url().to_string(),
+        };
+
+        let mut ver_buttons = h_flex().w_full().flex_wrap().gap_1p5().items_center();
+        {
+            let mut b = Button::new("cfg-calcite-ver-latest")
+                .label("Latest (auto)")
+                .xsmall()
+                .disabled(updating)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.apply_calcite_target_version(None, window, cx);
+                }));
+            b = if target_version.is_none() {
+                b.primary()
+            } else {
+                b.outline()
+            };
+            ver_buttons = ver_buttons.child(b);
+        }
+
+        if let Some(rel) = latest {
+            for line in &rel.lines {
+                let ver = line.version.clone();
+                let ver_click = ver.clone();
+                let active = target_version.as_deref() == Some(ver.as_str());
+                let mut b = Button::new(format!("cfg-calcite-ver-{ver}"))
+                    .label(format!("{} · {}", line.version, line.kind))
+                    .xsmall()
+                    .disabled(updating)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.apply_calcite_target_version(Some(&ver_click), window, cx);
+                    }));
+                b = if active { b.primary() } else { b.outline() };
+                ver_buttons = ver_buttons.child(b);
+            }
+        } else {
+            for fallback in ["26.4.1", "26.4", "26.3"] {
+                let active = target_version.as_deref() == Some(fallback);
+                let mut b = Button::new(format!("cfg-calcite-ver-fallback-{fallback}"))
+                    .label(fallback)
+                    .xsmall()
+                    .disabled(updating)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.apply_calcite_target_version(Some(fallback), window, cx);
+                    }));
+                b = if active { b.primary() } else { b.outline() };
+                ver_buttons = ver_buttons.child(b);
+            }
+        }
+
+        let variant_buttons = h_flex().w_full().flex_wrap().gap_1p5().children(
+            CalciteArchVariant::ALL.into_iter().map(|v| {
+                let active = v == variant;
+                let mut b = Button::new(format!("cfg-calcite-arch-{}", v.id()))
+                    .label(v.label())
+                    .xsmall()
+                    .disabled(updating)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.update_variant = v;
+                        match this.state.set_calcite_variant(v) {
+                            Ok(()) => {
+                                window.push_notification(
+                                    Notification::success(format!(
+                                        "Calcite Windows build set to {}.",
+                                        v.label()
+                                    )),
+                                    cx,
+                                );
+                            }
+                            Err(err) => {
+                                window.push_notification(Notification::error(err), cx);
+                            }
+                        }
+                        cx.notify();
+                    }));
+                if active {
+                    b = b.primary();
+                } else {
+                    b = b.outline();
+                }
+                b
+            }),
+        );
+
+        panel(cx)
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(div().font_semibold().child("Calcite version & updates"))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new("cfg-calcite-check")
+                                    .label(if checking { "Checking…" } else { "Check releases" })
+                                    .icon(IconName::RefreshCw)
+                                    .ghost()
+                                    .xsmall()
+                                    .disabled(checking || updating)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.state.check_calcite_update(false);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child({
+                                let mut btn = Button::new("cfg-calcite-open-update")
+                                    .label(if update_avail {
+                                        "Update available…"
+                                    } else {
+                                        "Open update dialog…"
+                                    })
+                                    .icon(IconName::ArrowDown)
+                                    .xsmall()
+                                    .on_click(cx.listener(Self::on_open_calcite_update_dialog));
+                                if update_avail {
+                                    btn = btn.warning();
+                                } else {
+                                    btn = btn.outline();
+                                }
+                                btn
+                            }),
+                    ),
+            )
+            .child(detail_row("Installed build", installed_text, cx))
+            .child(detail_row("Selected update version", resolved_summary, cx))
+            .child(detail_row("Download URL", download_preview, cx))
+            .child(
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_1p5()
+                    .child(muted("Version track for updates", cx))
+                    .child(ver_buttons)
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .gap_2()
+                            .items_center()
+                            .pt_1()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Input::new(&self.calcite_version_input).small().w_full()),
+                            )
+                            .child(
+                                Button::new("cfg-calcite-save-version")
+                                    .label("Save version")
+                                    .outline()
+                                    .small()
+                                    .disabled(updating)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let raw = this
+                                            .calcite_version_input
+                                            .read(cx)
+                                            .value()
+                                            .to_string();
+                                        this.apply_calcite_target_version(
+                                            Some(&raw),
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            ),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_1p5()
+                    .child(muted("Windows CPU build variant", cx))
+                    .child(variant_buttons),
             )
     }
 

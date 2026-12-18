@@ -19,8 +19,8 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use crate::playit_ipc::{
-    ClientRequest, PlayitSnapshot, encode_request, json_escape, parse_claim_exchange_response,
-    parse_claim_setup_response, parse_json, parse_server_envelope,
+    ClientRequest, JsonValue, PlayitSnapshot, encode_request, json_escape,
+    parse_claim_exchange_response, parse_claim_setup_response, parse_json, parse_server_envelope,
 };
 
 // ---------------------------------------------------------------------------
@@ -793,6 +793,32 @@ pub struct CalciteReleaseBuild {
     pub changes: Option<u64>,
 }
 
+/// One version line inside `https://calcitemc.com/api/releases.json`
+/// (e.g. `"26.4.1"`, `"26.4"`, or `"26.3"`), whose `tag` points to that line's latest build.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CalciteReleaseLine {
+    pub version: String,
+    pub kind: String,
+    pub tag: String,
+    pub plugin_api: Option<String>,
+    pub protocol: Option<u64>,
+    pub wasmtime_version: Option<String>,
+    pub commit: String,
+    pub built: String,
+    pub changes: Option<u64>,
+    pub recent_builds: Vec<CalciteReleaseBuild>,
+}
+
+impl CalciteReleaseLine {
+    pub fn short_commit(&self) -> &str {
+        if self.commit.len() > 7 {
+            &self.commit[..7]
+        } else {
+            &self.commit
+        }
+    }
+}
+
 /// Latest Calcite release information parsed from `https://calcitemc.com/api/releases.json`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CalciteReleaseSummary {
@@ -807,6 +833,7 @@ pub struct CalciteReleaseSummary {
     pub built: String,
     pub changes: Option<u64>,
     pub recent_builds: Vec<CalciteReleaseBuild>,
+    pub lines: Vec<CalciteReleaseLine>,
 }
 
 impl CalciteReleaseSummary {
@@ -815,6 +842,39 @@ impl CalciteReleaseSummary {
             &self.commit[..7]
         } else {
             &self.commit
+        }
+    }
+
+    /// Find a release line matching `version` (e.g. `"26.3"`).
+    pub fn find_line(&self, version: &str) -> Option<&CalciteReleaseLine> {
+        let needle = version.trim();
+        if needle.is_empty() || needle.eq_ignore_ascii_case("latest") {
+            return self.lines.first();
+        }
+        self.lines.iter().find(|line| line.version == needle)
+    }
+
+    /// Resolve the active target release line for a user's `target_version` setting
+    /// (`None` / `"latest"` -> newest overall line `lines[0]`).
+    pub fn resolve_target_line(&self, preferred_version: Option<&str>) -> Option<&CalciteReleaseLine> {
+        match preferred_version.map(str::trim).filter(|s| !s.is_empty()) {
+            None => self.lines.first(),
+            Some(ver) if ver.eq_ignore_ascii_case("latest") => self.lines.first(),
+            Some(ver) => self.find_line(ver),
+        }
+    }
+
+    /// Return the download URL for `line`: uses `calcitemc.com/download/archive/...`
+    /// when `line` is the overall newest build, and GitHub Releases tag URL otherwise.
+    pub fn download_url_for(
+        &self,
+        line: &CalciteReleaseLine,
+        variant: CalciteArchVariant,
+    ) -> String {
+        if line.tag == self.tag {
+            variant.archive_url().to_string()
+        } else {
+            variant.github_tag_url(&line.tag)
         }
     }
 }
@@ -830,6 +890,8 @@ pub struct CalciteInstallMeta {
     pub plugin_api: Option<String>,
     pub built: String,
     pub variant: CalciteArchVariant,
+    /// Pinned Calcite version line for updates (`None` = Latest overall).
+    pub target_version: Option<String>,
     pub skipped_tag: Option<String>,
     pub updated_at: String,
 }
@@ -848,60 +910,42 @@ impl CalciteInstallMeta {
     }
 }
 
-/// Parse `https://calcitemc.com/api/releases.json` using the pure-`std` JSON parser.
-pub fn parse_calcite_releases_json(json_text: &str) -> Result<CalciteReleaseSummary, String> {
-    let root = parse_json(json_text.trim())?;
-    let latest_version = root
-        .get_str("latest_version")
-        .unwrap_or_default()
-        .to_string();
-    let lines = root
-        .get_array("lines")
-        .ok_or_else(|| "Calcite releases API response is missing 'lines'.".to_string())?;
-    let first = lines
-        .first()
-        .ok_or_else(|| "Calcite releases API returned no release lines.".to_string())?;
-
-    let version = first
+fn parse_release_line(item: &JsonValue, fallback_version: &str) -> Result<CalciteReleaseLine, String> {
+    let version = item
         .get_str("version")
         .filter(|v| !v.is_empty())
-        .unwrap_or(latest_version.as_str())
+        .unwrap_or(fallback_version)
         .to_string();
-    let kind = first.get_str("kind").unwrap_or("nightly").to_string();
-    let tag = first
+    let kind = item.get_str("kind").unwrap_or("nightly").to_string();
+    let tag = item
         .get_str("tag")
         .filter(|t| !t.is_empty())
-        .ok_or_else(|| "Latest Calcite release entry is missing 'tag'.".to_string())?
+        .ok_or_else(|| format!("Calcite release line '{version}' is missing 'tag'."))?
         .to_string();
-    let plugin_api = first.get_str("plugin_api").map(str::to_string);
-    let protocol = first.get_u64("protocol");
-    let wasmtime_version = first.get_str("wasmtime_version").map(str::to_string);
-    let commit = first.get_str("commit").unwrap_or_default().to_string();
-    let built = first.get_str("built").unwrap_or_default().to_string();
-    let changes = first.get_u64("changes");
+    let plugin_api = item.get_str("plugin_api").map(str::to_string);
+    let protocol = item.get_u64("protocol");
+    let wasmtime_version = item.get_str("wasmtime_version").map(str::to_string);
+    let commit = item.get_str("commit").unwrap_or_default().to_string();
+    let built = item.get_str("built").unwrap_or_default().to_string();
+    let changes = item.get_u64("changes");
 
     let mut recent_builds = Vec::new();
-    if let Some(builds) = first.get_array("builds") {
-        for item in builds.iter().take(5) {
-            if let Some(b_tag) = item.get_str("tag") {
+    if let Some(builds) = item.get_array("builds") {
+        for build in builds.iter().take(10) {
+            if let Some(b_tag) = build.get_str("tag") {
                 recent_builds.push(CalciteReleaseBuild {
                     tag: b_tag.to_string(),
-                    plugin_api: item.get_str("plugin_api").map(str::to_string),
-                    protocol: item.get_u64("protocol"),
-                    commit: item.get_str("commit").unwrap_or_default().to_string(),
-                    built: item.get_str("built").unwrap_or_default().to_string(),
-                    changes: item.get_u64("changes"),
+                    plugin_api: build.get_str("plugin_api").map(str::to_string),
+                    protocol: build.get_u64("protocol"),
+                    commit: build.get_str("commit").unwrap_or_default().to_string(),
+                    built: build.get_str("built").unwrap_or_default().to_string(),
+                    changes: build.get_u64("changes"),
                 });
             }
         }
     }
 
-    Ok(CalciteReleaseSummary {
-        latest_version: if latest_version.is_empty() {
-            version.clone()
-        } else {
-            latest_version
-        },
+    Ok(CalciteReleaseLine {
         version,
         kind,
         tag,
@@ -912,6 +956,48 @@ pub fn parse_calcite_releases_json(json_text: &str) -> Result<CalciteReleaseSumm
         built,
         changes,
         recent_builds,
+    })
+}
+
+/// Parse `https://calcitemc.com/api/releases.json` using the pure-`std` JSON parser.
+pub fn parse_calcite_releases_json(json_text: &str) -> Result<CalciteReleaseSummary, String> {
+    let root = parse_json(json_text.trim())?;
+    let latest_version = root
+        .get_str("latest_version")
+        .unwrap_or_default()
+        .to_string();
+    let raw_lines = root
+        .get_array("lines")
+        .ok_or_else(|| "Calcite releases API response is missing 'lines'.".to_string())?;
+    if raw_lines.is_empty() {
+        return Err("Calcite releases API returned no release lines.".to_string());
+    }
+
+    let mut lines = Vec::with_capacity(raw_lines.len());
+    for (idx, item) in raw_lines.iter().enumerate() {
+        let fallback = if idx == 0 { latest_version.as_str() } else { "" };
+        lines.push(parse_release_line(item, fallback)?);
+    }
+
+    let first = lines[0].clone();
+
+    Ok(CalciteReleaseSummary {
+        latest_version: if latest_version.is_empty() {
+            first.version.clone()
+        } else {
+            latest_version
+        },
+        version: first.version.clone(),
+        kind: first.kind.clone(),
+        tag: first.tag.clone(),
+        plugin_api: first.plugin_api.clone(),
+        protocol: first.protocol,
+        wasmtime_version: first.wasmtime_version.clone(),
+        commit: first.commit.clone(),
+        built: first.built.clone(),
+        changes: first.changes,
+        recent_builds: first.recent_builds.clone(),
+        lines,
     })
 }
 
@@ -937,6 +1023,11 @@ pub fn load_calcite_meta(layout: &BenchLayout) -> Option<CalciteInstallMeta> {
         plugin_api: root.get_str("plugin_api").map(str::to_string),
         built: root.get_str("built").unwrap_or_default().to_string(),
         variant,
+        target_version: root
+            .get_str("target_version")
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("latest"))
+            .map(str::to_string),
         skipped_tag: root.get_str("skipped_tag").map(str::to_string),
         updated_at: root.get_str("updated_at").unwrap_or_default().to_string(),
     })
@@ -953,12 +1044,18 @@ pub fn save_calcite_meta(layout: &BenchLayout, meta: &CalciteInstallMeta) -> Res
         Some(api) => format!(r#","plugin_api":"{}""#, json_escape(api)),
         None => String::new(),
     };
+    let target_field = match &meta.target_version {
+        Some(ver) if !ver.trim().is_empty() => {
+            format!(r#","target_version":"{}""#, json_escape(ver.trim()))
+        }
+        _ => String::new(),
+    };
     let skipped_field = match &meta.skipped_tag {
         Some(tag) if !tag.is_empty() => format!(r#","skipped_tag":"{}""#, json_escape(tag)),
         _ => String::new(),
     };
     let body = format!(
-        r#"{{"version":"{}","tag":"{}","commit":"{}","built":"{}","variant":"{}","updated_at":"{}"{protocol_field}{plugin_api_field}{skipped_field}}}"#,
+        r#"{{"version":"{}","tag":"{}","commit":"{}","built":"{}","variant":"{}","updated_at":"{}"{protocol_field}{plugin_api_field}{target_field}{skipped_field}}}"#,
         json_escape(&meta.version),
         json_escape(&meta.tag),
         json_escape(&meta.commit),
@@ -970,9 +1067,8 @@ pub fn save_calcite_meta(layout: &BenchLayout, meta: &CalciteInstallMeta) -> Res
         .map_err(|e| format!("Couldn't write calcite-meta.json: {e}"))
 }
 
-/// Record a release tag the user asked to skip for auto-prompts.
-pub fn set_skipped_calcite_tag(layout: &BenchLayout, tag: &str) -> Result<(), String> {
-    let mut meta = load_calcite_meta(layout).unwrap_or(CalciteInstallMeta {
+fn default_calcite_meta() -> CalciteInstallMeta {
+    CalciteInstallMeta {
         version: String::new(),
         tag: String::new(),
         commit: String::new(),
@@ -980,22 +1076,60 @@ pub fn set_skipped_calcite_tag(layout: &BenchLayout, tag: &str) -> Result<(), St
         plugin_api: None,
         built: String::new(),
         variant: CalciteArchVariant::detect_host(),
+        target_version: None,
         skipped_tag: None,
         updated_at: String::new(),
-    });
+    }
+}
+
+/// Record a release tag the user asked to skip for auto-prompts.
+pub fn set_skipped_calcite_tag(layout: &BenchLayout, tag: &str) -> Result<(), String> {
+    let mut meta = load_calcite_meta(layout).unwrap_or_else(default_calcite_meta);
     meta.skipped_tag = Some(tag.to_string());
     save_calcite_meta(layout, &meta)
 }
 
-/// True when `latest` differs from the installed tag (or install has no metadata).
+/// Persist the user's preferred Calcite version track (`None` = Latest overall,
+/// or e.g. `Some("26.3")` / `Some("26.4")`) into `calcite-meta.json`.
+pub fn set_target_calcite_version(
+    layout: &BenchLayout,
+    version: Option<&str>,
+) -> Result<CalciteInstallMeta, String> {
+    let mut meta = load_calcite_meta(layout).unwrap_or_else(default_calcite_meta);
+    meta.target_version = version
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("latest"))
+        .map(str::to_string);
+    meta.skipped_tag = None;
+    save_calcite_meta(layout, &meta)?;
+    Ok(meta)
+}
+
+/// Persist the user's preferred Windows CPU build variant into `calcite-meta.json`.
+pub fn set_calcite_variant(
+    layout: &BenchLayout,
+    variant: CalciteArchVariant,
+) -> Result<CalciteInstallMeta, String> {
+    let mut meta = load_calcite_meta(layout).unwrap_or_else(default_calcite_meta);
+    meta.variant = variant;
+    save_calcite_meta(layout, &meta)?;
+    Ok(meta)
+}
+
+/// True when the selected target release line differs from the installed tag
+/// (or install has no metadata yet).
 pub fn is_calcite_update_available(
     installed: Option<&CalciteInstallMeta>,
     latest: &CalciteReleaseSummary,
 ) -> bool {
+    let preferred = installed.and_then(|m| m.target_version.as_deref());
+    let Some(target) = latest.resolve_target_line(preferred) else {
+        return false;
+    };
     match installed {
         None => true,
         Some(meta) if meta.tag.trim().is_empty() => true,
-        Some(meta) => meta.tag != latest.tag,
+        Some(meta) => meta.tag != target.tag,
     }
 }
 
@@ -1662,9 +1796,22 @@ pub fn setup_bench(
 
     // ---- Calcite ----
     if !layout.calcite_exe().is_file() {
-        let variant = load_calcite_meta(layout)
+        let existing_meta = load_calcite_meta(layout);
+        let variant = existing_meta
+            .as_ref()
             .map(|m| m.variant)
             .unwrap_or_else(CalciteArchVariant::detect_host);
+        let target_version = existing_meta.as_ref().and_then(|m| m.target_version.clone());
+        let fetched_release = fetch_latest_calcite_release().ok();
+        let chosen_line = fetched_release
+            .as_ref()
+            .and_then(|rel| rel.resolve_target_line(target_version.as_deref()))
+            .cloned();
+        let download_url = match (&fetched_release, &chosen_line) {
+            (Some(rel), Some(line)) => rel.download_url_for(line, variant),
+            _ => variant.archive_url().to_string(),
+        };
+
         log_progress(
             on_progress,
             "Calcite",
@@ -1679,7 +1826,7 @@ pub fn setup_bench(
         let _ = fs::remove_file(&archive);
         let _ = fs::remove_dir_all(&staging);
 
-        download_file(variant.archive_url(), &part)?;
+        download_file(&download_url, &part)?;
         verify_zip_magic(&part)?;
         fs::rename(&part, &archive).map_err(|e| e.to_string())?;
 
@@ -1690,17 +1837,18 @@ pub fn setup_bench(
         let _ = fs::remove_dir_all(&staging);
         let _ = fs::remove_file(&archive);
 
-        if let Ok(release) = fetch_latest_calcite_release() {
+        if let Some(line) = chosen_line {
             let _ = save_calcite_meta(
                 layout,
                 &CalciteInstallMeta {
-                    version: release.version,
-                    tag: release.tag,
-                    commit: release.commit,
-                    protocol: release.protocol,
-                    plugin_api: release.plugin_api,
-                    built: release.built,
+                    version: line.version,
+                    tag: line.tag,
+                    commit: line.commit,
+                    protocol: line.protocol,
+                    plugin_api: line.plugin_api,
+                    built: line.built,
                     variant,
+                    target_version,
                     skipped_tag: None,
                     updated_at: local_timestamp(),
                 },
@@ -1716,6 +1864,7 @@ pub fn setup_bench(
                     plugin_api: None,
                     built: String::new(),
                     variant,
+                    target_version,
                     skipped_tag: None,
                     updated_at: local_timestamp(),
                 },
@@ -1925,17 +2074,31 @@ pub fn swap_calcite_binaries(layout: &BenchLayout, source_dir: &Path) -> Result<
     }
 }
 
-/// Update `calcite.exe` safely:
-/// 1. Back up the world folder first (aborts if backup fails).
-/// 2. Download the selected always-latest Windows archive and verify ZIP magic bytes.
-/// 3. Stage extract into `downloads/` and atomically swap `calcite.exe` with rollback.
-/// 4. Record the installed build in `calcite-meta.json`.
+/// Update `calcite.exe` safely for the chosen `preferred_version` (`None` = Latest):
+/// 1. Resolve target version line and its latest tag (`calcitemc.com` archive for latest, GitHub tag for older pinned lines).
+/// 2. Back up the world folder first (aborts if backup fails).
+/// 3. Download the selected Windows archive and verify ZIP magic bytes.
+/// 4. Stage extract into `downloads/` and atomically swap `calcite.exe` with rollback.
+/// 5. Record the installed build and pinned `target_version` in `calcite-meta.json`.
 pub fn update_calcite(
     layout: &BenchLayout,
     release: &CalciteReleaseSummary,
+    preferred_version: Option<&str>,
     variant: CalciteArchVariant,
     on_progress: &mut dyn FnMut(SetupProgress),
 ) -> Result<CalciteUpdateOutcome, String> {
+    let target_line = release.resolve_target_line(preferred_version).ok_or_else(|| {
+        match preferred_version {
+            Some(ver) => format!("Calcite version '{ver}' was not found in releases.json."),
+            None => "Calcite releases.json contained no builds.".to_string(),
+        }
+    })?;
+    let download_url = release.download_url_for(target_line, variant);
+    let saved_target_version = preferred_version
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("latest"))
+        .map(str::to_string);
+
     fs::create_dir_all(layout.downloads_dir()).map_err(|e| e.to_string())?;
 
     log_progress(
@@ -1943,7 +2106,7 @@ pub fn update_calcite(
         "World backup",
         "Backing up your world before updating Calcite…",
     );
-    let backup_archive = backup_world_for_update(layout, &release.tag)?;
+    let backup_archive = backup_world_for_update(layout, &target_line.tag)?;
     if let Some(archive) = &backup_archive {
         let name = archive
             .file_name()
@@ -1972,9 +2135,14 @@ pub fn update_calcite(
     log_progress(
         on_progress,
         "Downloading",
-        format!("Downloading {} ({})…", variant.archive_name(), release.tag),
+        format!(
+            "Downloading {} (Calcite {} · {})…",
+            variant.archive_name(),
+            target_line.version,
+            target_line.tag
+        ),
     );
-    download_file(variant.archive_url(), &part)?;
+    download_file(&download_url, &part)?;
     verify_zip_magic(&part)?;
     fs::rename(&part, &archive).map_err(|e| e.to_string())?;
 
@@ -1989,20 +2157,21 @@ pub fn update_calcite(
     log_progress(
         on_progress,
         "Installing",
-        format!("Updating calcite.exe to {}…", release.tag),
+        format!("Updating calcite.exe to {}…", target_line.tag),
     );
     swap_calcite_binaries(layout, &staged_source)?;
     let _ = fs::remove_dir_all(&staging);
     let _ = fs::remove_file(&archive);
 
     let meta = CalciteInstallMeta {
-        version: release.version.clone(),
-        tag: release.tag.clone(),
-        commit: release.commit.clone(),
-        protocol: release.protocol,
-        plugin_api: release.plugin_api.clone(),
-        built: release.built.clone(),
+        version: target_line.version.clone(),
+        tag: target_line.tag.clone(),
+        commit: target_line.commit.clone(),
+        protocol: target_line.protocol,
+        plugin_api: target_line.plugin_api.clone(),
+        built: target_line.built.clone(),
         variant,
+        target_version: saved_target_version,
         skipped_tag: None,
         updated_at: local_timestamp(),
     };
@@ -2011,12 +2180,15 @@ pub fn update_calcite(
     log_progress(
         on_progress,
         "Complete",
-        format!("Updated Calcite to {} ({}).", release.version, release.tag),
+        format!(
+            "Updated Calcite to {} ({}).",
+            target_line.version, target_line.tag
+        ),
     );
 
     Ok(CalciteUpdateOutcome {
-        version: release.version.clone(),
-        tag: release.tag.clone(),
+        version: target_line.version.clone(),
+        tag: target_line.tag.clone(),
         variant,
         backup_archive,
     })
@@ -4109,6 +4281,22 @@ mod tests {
                             "changes": 30
                         }
                     ]
+                },
+                {
+                    "version": "26.3",
+                    "kind": "maintenance",
+                    "tag": "nightly-26.3",
+                    "commit": "65da8b78dc647f00dd1e55317d976c0e0fedbdfd",
+                    "built": "2026-12-09T13:58:03Z",
+                    "changes": 0,
+                    "builds": [
+                        {
+                            "tag": "nightly-26.3",
+                            "commit": "65da8b78dc647f00dd1e55317d976c0e0fedbdfd",
+                            "built": "2026-12-09T13:58:03Z",
+                            "changes": 0
+                        }
+                    ]
                 }
             ]
         }"#;
@@ -4121,6 +4309,19 @@ mod tests {
         assert_eq!(summary.short_commit(), "2d74ef0");
         assert_eq!(summary.changes, Some(30));
         assert_eq!(summary.recent_builds.len(), 1);
+        assert_eq!(summary.lines.len(), 2);
+
+        let line_26_3 = summary.resolve_target_line(Some("26.3")).unwrap();
+        assert_eq!(line_26_3.tag, "nightly-26.3");
+        assert_eq!(
+            summary.download_url_for(line_26_3, CalciteArchVariant::X64Avx2),
+            "https://github.com/ellipog/calcite/releases/download/nightly-26.3/calcite-windows-x64.zip"
+        );
+        let line_latest = summary.resolve_target_line(None).unwrap();
+        assert_eq!(
+            summary.download_url_for(line_latest, CalciteArchVariant::X64Avx2),
+            "https://calcitemc.com/download/archive/calcite-windows-x64.zip"
+        );
     }
 
     #[test]
@@ -4128,6 +4329,30 @@ mod tests {
         let layout = temp_bench("calcite-meta");
         fs::create_dir_all(layout.calcite_dir()).unwrap();
 
+        let line_latest = CalciteReleaseLine {
+            version: "26.4.1".into(),
+            kind: "nightly".into(),
+            tag: "nightly-2026-12-18.2".into(),
+            plugin_api: Some("1.0.0".into()),
+            protocol: Some(779),
+            wasmtime_version: Some("48.0.11".into()),
+            commit: "2d74ef08384".into(),
+            built: "2026-12-18T08:43:51Z".into(),
+            changes: Some(30),
+            recent_builds: Vec::new(),
+        };
+        let line_26_3 = CalciteReleaseLine {
+            version: "26.3".into(),
+            kind: "maintenance".into(),
+            tag: "nightly-26.3".into(),
+            plugin_api: None,
+            protocol: None,
+            wasmtime_version: None,
+            commit: "65da8b78dc6".into(),
+            built: "2026-12-09T13:58:03Z".into(),
+            changes: Some(0),
+            recent_builds: Vec::new(),
+        };
         let release = CalciteReleaseSummary {
             latest_version: "26.4.1".into(),
             version: "26.4.1".into(),
@@ -4140,6 +4365,7 @@ mod tests {
             built: "2026-12-18T08:43:51Z".into(),
             changes: Some(30),
             recent_builds: Vec::new(),
+            lines: vec![line_latest, line_26_3],
         };
 
         assert!(is_calcite_update_available(None, &release));
@@ -4152,6 +4378,7 @@ mod tests {
             plugin_api: Some("1.0.0".into()),
             built: "2026-12-18T08:43:51Z".into(),
             variant: CalciteArchVariant::X64V2,
+            target_version: None,
             skipped_tag: None,
             updated_at: "20261218-100000".into(),
         };
@@ -4159,6 +4386,20 @@ mod tests {
         let loaded = load_calcite_meta(&layout).unwrap();
         assert_eq!(loaded, meta);
         assert!(!is_calcite_update_available(Some(&loaded), &release));
+
+        // Pinning to 26.3 while on 26.4.1 flags update to nightly-26.3.
+        let pinned = set_target_calcite_version(&layout, Some("26.3")).unwrap();
+        assert_eq!(pinned.target_version.as_deref(), Some("26.3"));
+        assert!(is_calcite_update_available(Some(&pinned), &release));
+
+        // Already on nightly-26.3 and pinned to 26.3 -> no update available.
+        let on_26_3 = CalciteInstallMeta {
+            version: "26.3".into(),
+            tag: "nightly-26.3".into(),
+            target_version: Some("26.3".into()),
+            ..pinned
+        };
+        assert!(!is_calcite_update_available(Some(&on_26_3), &release));
 
         set_skipped_calcite_tag(&layout, "nightly-2026-12-19").unwrap();
         let loaded2 = load_calcite_meta(&layout).unwrap();
