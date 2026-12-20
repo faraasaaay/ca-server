@@ -158,9 +158,19 @@ pub fn parse_latest_manifest_json(json_text: &str) -> Result<AppReleaseInfo, Str
     })
 }
 
-/// Fetch the latest tagged GitHub Release (`latest.json` asset preferred, with
-/// fallback to the standard GitHub Releases API JSON).
+/// Fetch the latest tagged GitHub Release. Prefers the direct `latest.json`
+/// download redirect on `github.com` (avoids `api.github.com` rate limits) and
+/// falls back to the GitHub Releases REST API.
 pub fn fetch_latest_app_release() -> Result<AppReleaseInfo, String> {
+    let direct_manifest_url = format!(
+        "https://github.com/{APP_REPO_OWNER}/{APP_REPO_NAME}/releases/latest/download/latest.json"
+    );
+    if let Ok(manifest_text) = backend::fetch_text(&direct_manifest_url, 64 * 1024) {
+        if let Ok(manifest) = parse_latest_manifest_json(&manifest_text) {
+            return Ok(manifest);
+        }
+    }
+
     let api_url = format!(
         "https://api.github.com/repos/{APP_REPO_OWNER}/{APP_REPO_NAME}/releases/latest"
     );

@@ -539,21 +539,86 @@ fn download_with_curl(curl: &Path, url: &str, destination: &Path) -> Result<(), 
         .arg("--fail")
         .arg("--retry")
         .arg("2")
+        .arg("-A")
+        .arg("CalciteServer");
+    if url.contains("api.github.com") {
+        command.arg("-H").arg("Accept: application/vnd.github+json");
+    }
+    command
+        .arg("-w")
+        .arg("%{http_code}")
         .arg("-o")
         .arg(destination)
         .arg(url);
     hide_console(&mut command);
-    let status = command
-        .status()
+    let output = command
+        .output()
         .map_err(|e| format!("Couldn't run curl: {e}"))?;
-    if !status.success() {
-        return Err(format!("Download failed ({status}) for {url}"));
+    if !output.status.success() {
+        let code = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let detail = if !code.is_empty() && code != "000" {
+            format!("HTTP {code}")
+        } else if !stderr.is_empty() {
+            stderr
+        } else {
+            output.status.to_string()
+        };
+        return Err(format!("Download failed ({detail}) for {url}"));
     }
     let len = fs::metadata(destination).map_err(|e| e.to_string())?.len();
     if len == 0 {
         return Err(format!("Download produced an empty file for {url}"));
     }
     Ok(())
+}
+
+/// Extract a release tag from a redirected GitHub `/releases/tag/<tag>` URL.
+pub fn extract_tag_from_release_url(url: &str) -> Option<String> {
+    let (_, rest) = url.split_once("/releases/tag/")?;
+    let tag = rest
+        .split(['?', '#', '/'])
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    Some(tag.to_string())
+}
+
+/// Resolve the latest GitHub release tag via HTTP redirect on `github.com`
+/// (avoids the unauthenticated 60 req/hr `api.github.com` rate limit).
+pub fn resolve_github_latest_tag(owner: &str, repo: &str) -> Result<String, String> {
+    let curl = find_on_path("curl.exe")
+        .or_else(|| find_on_path("curl"))
+        .ok_or_else(|| "curl was not found; cannot resolve latest GitHub release.".to_string())?;
+    let url = format!("https://github.com/{owner}/{repo}/releases/latest");
+    let sink = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    let mut command = Command::new(&curl);
+    command
+        .arg("-sS")
+        .arg("-L")
+        .arg("-I")
+        .arg("--fail")
+        .arg("-A")
+        .arg("CalciteServer")
+        .arg("-o")
+        .arg(sink)
+        .arg("-w")
+        .arg("%{url_effective}")
+        .arg(&url);
+    hide_console(&mut command);
+    let output = command
+        .output()
+        .map_err(|e| format!("Couldn't run curl: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(format!(
+            "Couldn't resolve latest release for {owner}/{repo}: {stderr}"
+        ));
+    }
+    let effective = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    extract_tag_from_release_url(&effective).ok_or_else(|| {
+        format!("GitHub redirect for {owner}/{repo} did not include a release tag ({effective})")
+    })
 }
 
 fn download_plain_http(url: &str, destination: &Path) -> Result<(), String> {

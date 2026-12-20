@@ -315,6 +315,26 @@ pub fn parse_playit_release_json(json_text: &str) -> Result<ComponentReleaseInfo
 pub fn fetch_component_latest(kind: ComponentKind) -> Result<ComponentReleaseInfo, String> {
     match kind {
         ComponentKind::Gate => {
+            if let Ok(tag) = backend::resolve_github_latest_tag("minekube", "gate") {
+                let version = tag.trim_start_matches('v').to_string();
+                let asset = format!("gate_{version}_windows_amd64.exe");
+                let download_url = format!(
+                    "https://github.com/minekube/gate/releases/download/{tag}/{asset}"
+                );
+                let sums_url = format!(
+                    "https://github.com/minekube/gate/releases/download/{tag}/checksums.txt"
+                );
+                let sha256 = backend::fetch_text(&sums_url, 32 * 1024)
+                    .ok()
+                    .and_then(|sums| crate::app_update::parse_sha256sums(&sums, &asset));
+                return Ok(ComponentReleaseInfo {
+                    kind: ComponentKind::Gate,
+                    version,
+                    build: None,
+                    download_url,
+                    sha256,
+                });
+            }
             let json = backend::fetch_text(
                 "https://api.github.com/repos/minekube/gate/releases/latest",
                 256 * 1024,
@@ -346,6 +366,18 @@ pub fn fetch_component_latest(kind: ComponentKind) -> Result<ComponentReleaseInf
             parse_geyser_build_json(ComponentKind::Floodgate, "floodgate", &json)
         }
         ComponentKind::Playit => {
+            if let Ok(tag) = backend::resolve_github_latest_tag("playit-cloud", "playit-agent") {
+                let download_url = format!(
+                    "https://github.com/playit-cloud/playit-agent/releases/download/{tag}/playitd-windows-x86_64-signed.exe"
+                );
+                return Ok(ComponentReleaseInfo {
+                    kind: ComponentKind::Playit,
+                    version: tag.trim_start_matches('v').to_string(),
+                    build: None,
+                    download_url,
+                    sha256: None,
+                });
+            }
             let json = backend::fetch_text(
                 "https://api.github.com/repos/playit-cloud/playit-agent/releases/latest",
                 256 * 1024,
@@ -478,6 +510,29 @@ mod tests {
         let info = parse_playit_release_json(raw).unwrap();
         assert_eq!(info.version, "0.15.26");
         assert_eq!(info.download_url, "https://example.com/playitd.exe");
+    }
+
+    #[test]
+    fn extracts_tag_and_parses_gate_release() {
+        assert_eq!(
+            backend::extract_tag_from_release_url("https://github.com/minekube/gate/releases/tag/v0.84.15").as_deref(),
+            Some("v0.84.15")
+        );
+        let raw = r#"{
+            "tag_name": "v0.84.15",
+            "assets": [{
+                "name": "gate_0.84.15_windows_amd64.exe",
+                "browser_download_url": "https://example.com/gate.exe",
+                "digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            }]
+        }"#;
+        let info = parse_gate_release_json(raw).unwrap();
+        assert_eq!(info.version, "0.84.15");
+        assert_eq!(info.download_url, "https://example.com/gate.exe");
+        assert_eq!(
+            info.sha256.as_deref(),
+            Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+        );
     }
 
     #[test]
