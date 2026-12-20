@@ -85,7 +85,7 @@ pub(super) fn page_header(
 pub(super) fn missing_bench_hint(state: &BenchState, cx: &mut Context<CalciteApp>) -> impl IntoElement {
     let missing: Vec<&str> = state
         .components()
-        .into_iter()
+        .iter()
         .filter(|component| !component.present)
         .map(|component| component.name)
         .collect();

@@ -8,9 +8,9 @@
 //! to **one logical core** (100% = one core fully busy, up to `logical_cores * 100%`),
 //! while `calcite_cpu_pct` stays total-system normalized (0–100%).
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -130,9 +130,8 @@ pub struct ServerDiagnostics {
     pub last_mspt: Option<f32>,
 }
 
-/// Parse console output into actionable diagnostics for Overview and Console.
-pub fn parse_server_diagnostics(console: &str) -> ServerDiagnostics {
-    let mut diag = ServerDiagnostics::default();
+/// Update `diag` incrementally from a chunk of new console lines.
+pub fn update_server_diagnostics(diag: &mut ServerDiagnostics, console: &str) {
     for line in console.lines() {
         let upper = line.to_ascii_uppercase();
         if line.contains("Can't keep up!") {
@@ -169,6 +168,12 @@ pub fn parse_server_diagnostics(console: &str) -> ServerDiagnostics {
             }
         }
     }
+}
+
+/// Parse console output into actionable diagnostics for Overview and Console.
+pub fn parse_server_diagnostics(console: &str) -> ServerDiagnostics {
+    let mut diag = ServerDiagnostics::default();
+    update_server_diagnostics(&mut diag, console);
     diag
 }
 
@@ -309,6 +314,7 @@ pub fn compute_process_cpu(dc_secs: f64, dt_secs: f64, cores: u32) -> (f32, f32)
 pub struct MetricsSampler {
     latest: Arc<Mutex<SysMetrics>>,
     stop: Arc<AtomicBool>,
+    poll_interval_ms: Arc<AtomicU64>,
     handle: Option<JoinHandle<()>>,
     drive: Arc<Mutex<char>>,
     pids: Arc<Mutex<(u32, u32)>>,
@@ -319,6 +325,7 @@ impl MetricsSampler {
         let drive_char = extract_drive_letter(bench_root).unwrap_or('C');
         let drive = Arc::new(Mutex::new(drive_char));
         let pids = Arc::new(Mutex::new((0u32, 0u32)));
+        let poll_interval_ms = Arc::new(AtomicU64::new(5000));
         let latest = Arc::new(Mutex::new(SysMetrics {
             disk_drive: format!("{drive_char}:"),
             ..SysMetrics::default()
@@ -329,16 +336,29 @@ impl MetricsSampler {
         let thread_stop = Arc::clone(&stop);
         let thread_drive = Arc::clone(&drive);
         let thread_pids = Arc::clone(&pids);
+        let thread_interval = Arc::clone(&poll_interval_ms);
         let handle = thread::spawn(move || {
-            sample_loop(thread_drive, thread_pids, thread_latest, thread_stop);
+            sample_loop(
+                thread_drive,
+                thread_pids,
+                thread_interval,
+                thread_latest,
+                thread_stop,
+            );
         });
         Self {
             latest,
             stop,
+            poll_interval_ms,
             handle: Some(handle),
             drive,
             pids,
         }
+    }
+
+    pub fn set_poll_interval_ms(&self, ms: u64) {
+        self.poll_interval_ms
+            .store(ms.clamp(500, 30_000), Ordering::Relaxed);
     }
 
     pub fn set_pids(&self, calcite_pid: Option<u32>, velocity_pid: Option<u32>) {
@@ -380,6 +400,22 @@ mod win32 {
 
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
     const PROCESS_VM_READ: u32 = 0x0010;
+    const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+    const INVALID_HANDLE_VALUE: Handle = -1isize as Handle;
+
+    #[repr(C)]
+    struct ProcessEntry32W {
+        dw_size: u32,
+        cnt_usage: u32,
+        th32_process_id: u32,
+        th32_default_heap_id: usize,
+        th32_module_id: u32,
+        cnt_threads: u32,
+        th32_parent_process_id: u32,
+        pc_pri_class_base: i32,
+        dw_flags: u32,
+        sz_exe_file: [u16; 260],
+    }
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
@@ -451,6 +487,115 @@ mod win32 {
             ppsmem_counters: *mut ProcessMemoryCountersEx,
             cb: u32,
         ) -> Bool;
+        fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> Handle;
+        fn Process32FirstW(h_snapshot: Handle, lppe: *mut ProcessEntry32W) -> Bool;
+        fn Process32NextW(h_snapshot: Handle, lppe: *mut ProcessEntry32W) -> Bool;
+    }
+
+    /// Cached Win32 process handle avoiding OpenProcess/CloseHandle every tick.
+    pub struct CachedProcessHandle {
+        pid: u32,
+        handle: Handle,
+    }
+
+    impl CachedProcessHandle {
+        pub fn open(pid: u32) -> Option<Self> {
+            if pid == 0 {
+                return None;
+            }
+            unsafe {
+                let mut handle =
+                    OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, 0, pid);
+                if handle.is_null() {
+                    handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+                }
+                if handle.is_null() {
+                    return None;
+                }
+                Some(Self { pid, handle })
+            }
+        }
+
+        pub fn pid(&self) -> u32 {
+            self.pid
+        }
+
+        /// Returns `(cpu_seconds, working_set_bytes, private_bytes)`.
+        pub fn stats(&self) -> Option<(f64, u64, u64)> {
+            unsafe {
+                let mut creation = FileTime::default();
+                let mut exit = FileTime::default();
+                let mut kernel = FileTime::default();
+                let mut user = FileTime::default();
+                if GetProcessTimes(
+                    self.handle,
+                    &mut creation,
+                    &mut exit,
+                    &mut kernel,
+                    &mut user,
+                ) == 0
+                {
+                    return None;
+                }
+                let cpu_secs =
+                    (kernel.to_u64().saturating_add(user.to_u64())) as f64 / 10_000_000.0;
+
+                let mut counters = ProcessMemoryCountersEx {
+                    cb: size_of::<ProcessMemoryCountersEx>() as u32,
+                    ..ProcessMemoryCountersEx::default()
+                };
+                let (ws, priv_bytes) =
+                    if K32GetProcessMemoryInfo(self.handle, &mut counters, counters.cb) != 0 {
+                        (
+                            counters.working_set_size as u64,
+                            counters.private_usage as u64,
+                        )
+                    } else {
+                        (0, 0)
+                    };
+                Some((cpu_secs, ws, priv_bytes))
+            }
+        }
+    }
+
+    impl Drop for CachedProcessHandle {
+        fn drop(&mut self) {
+            if !self.handle.is_null() {
+                unsafe {
+                    CloseHandle(self.handle);
+                }
+            }
+        }
+    }
+
+    /// Return direct child PIDs of `parent_pid` (e.g. Gate's managed `geyserlite.exe`).
+    pub fn child_pids(parent_pid: u32) -> Vec<u32> {
+        if parent_pid == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snap.is_null() || snap == INVALID_HANDLE_VALUE {
+                return out;
+            }
+            let mut entry: ProcessEntry32W = zeroed();
+            entry.dw_size = size_of::<ProcessEntry32W>() as u32;
+            if Process32FirstW(snap, &mut entry) != 0 {
+                loop {
+                    if entry.th32_parent_process_id == parent_pid
+                        && entry.th32_process_id != parent_pid
+                    {
+                        out.push(entry.th32_process_id);
+                    }
+                    if Process32NextW(snap, &mut entry) == 0 {
+                        break;
+                    }
+                }
+            }
+            CloseHandle(snap);
+        }
+        out
     }
 
     pub fn system_times() -> Option<(u64, u64, u64)> {
@@ -491,44 +636,48 @@ mod win32 {
             Some((used, total))
         }
     }
+}
 
-    /// Returns `(cpu_seconds, working_set_bytes, private_bytes)` for `pid`.
-    pub fn process_stats(pid: u32) -> Option<(f64, u64, u64)> {
+#[cfg(windows)]
+struct ProcTracker {
+    handle: Option<win32::CachedProcessHandle>,
+    prev_cpu: Option<(f64, Instant)>,
+}
+
+#[cfg(windows)]
+impl ProcTracker {
+    fn new() -> Self {
+        Self {
+            handle: None,
+            prev_cpu: None,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.handle = None;
+        self.prev_cpu = None;
+    }
+
+    /// Returns `(cpu_delta_secs, dt_secs, working_set, private_bytes)` for `pid`.
+    fn sample(&mut self, pid: u32, now: Instant) -> Option<(f64, f64, u64, u64)> {
         if pid == 0 {
+            self.reset();
             return None;
         }
-        unsafe {
-            let mut handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, 0, pid);
-            if handle.is_null() {
-                handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-            }
-            if handle.is_null() {
-                return None;
-            }
-            let mut creation = FileTime::default();
-            let mut exit = FileTime::default();
-            let mut kernel = FileTime::default();
-            let mut user = FileTime::default();
-            let cpu_secs = if GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) != 0 {
-                // FILETIME units are 100 nanoseconds.
-                (kernel.to_u64().saturating_add(user.to_u64())) as f64 / 10_000_000.0
-            } else {
-                0.0
-            };
-
-            let mut counters = ProcessMemoryCountersEx {
-                cb: size_of::<ProcessMemoryCountersEx>() as u32,
-                ..ProcessMemoryCountersEx::default()
-            };
-            let (ws, priv_bytes) =
-                if K32GetProcessMemoryInfo(handle, &mut counters, counters.cb) != 0 {
-                    (counters.working_set_size as u64, counters.private_usage as u64)
-                } else {
-                    (0, 0)
-                };
-            CloseHandle(handle);
-            Some((cpu_secs, ws, priv_bytes))
+        if self.handle.as_ref().map(|h| h.pid()) != Some(pid) {
+            self.handle = win32::CachedProcessHandle::open(pid);
+            self.prev_cpu = None;
         }
+        let Some((cpu_secs, ws, priv_b)) = self.handle.as_ref()?.stats() else {
+            self.reset();
+            return None;
+        };
+        let (dc, dt) = match self.prev_cpu {
+            Some((last_cpu, last_t)) => ((cpu_secs - last_cpu).max(0.0), now.duration_since(last_t).as_secs_f64()),
+            None => (0.0, 0.0),
+        };
+        self.prev_cpu = Some((cpu_secs, now));
+        Some((dc, dt, ws, priv_b))
     }
 }
 
@@ -536,6 +685,7 @@ mod win32 {
 fn sample_loop(
     drive: Arc<Mutex<char>>,
     pids: Arc<Mutex<(u32, u32)>>,
+    poll_interval_ms: Arc<AtomicU64>,
     latest: Arc<Mutex<SysMetrics>>,
     stop: Arc<AtomicBool>,
 ) {
@@ -544,8 +694,11 @@ fn sample_loop(
         .unwrap_or(1)
         .max(1);
     let mut prev_sys: Option<(u64, u64, u64)> = win32::system_times();
-    let mut prev_calcite: Option<(u32, f64, Instant)> = None;
-    let mut prev_velocity: Option<(u32, f64, Instant)> = None;
+    let mut calcite_tracker = ProcTracker::new();
+    let mut proxy_tracker = ProcTracker::new();
+    let mut proxy_children: HashMap<u32, ProcTracker> = HashMap::new();
+    let mut last_proxy_pid: u32 = 0;
+    let mut child_scan_tick: u32 = 0;
 
     while !stop.load(Ordering::Relaxed) {
         let now = Instant::now();
@@ -576,37 +729,57 @@ fn sample_loop(
             None => (None, None),
         };
 
-        let sample_proc = |pid: u32, prev: &mut Option<(u32, f64, Instant)>| {
-            if pid == 0 {
-                *prev = None;
-                return (None, None, None, None);
-            }
-            let Some((cpu_secs, ws, priv_b)) = win32::process_stats(pid) else {
-                *prev = None;
-                return (None, None, None, None);
-            };
-            let (sys_p, core_p) = match *prev {
-                Some((last_pid, last_cpu, last_t)) if last_pid == pid => {
-                    let dt = now.duration_since(last_t).as_secs_f64();
-                    let dc = cpu_secs - last_cpu;
-                    let (s, c) = compute_process_cpu(dc, dt, cores);
-                    (Some(s), Some(c))
-                }
-                _ => (Some(0.0), Some(0.0)),
-            };
-            *prev = Some((pid, cpu_secs, now));
-            (
-                sys_p,
-                core_p,
-                (ws > 0).then_some(ws),
-                (priv_b > 0).then_some(priv_b),
-            )
-        };
-
         let (calcite_cpu_pct, calcite_core_cpu_pct, calcite_ram_bytes, calcite_private_bytes) =
-            sample_proc(c_pid, &mut prev_calcite);
+            match calcite_tracker.sample(c_pid, now) {
+                Some((dc, dt, ws, priv_b)) => {
+                    let (s, c) = compute_process_cpu(dc, dt, cores);
+                    (
+                        Some(s),
+                        Some(c),
+                        (ws > 0).then_some(ws),
+                        (priv_b > 0).then_some(priv_b),
+                    )
+                }
+                None => (None, None, None, None),
+            };
+
+        if v_pid != last_proxy_pid {
+            proxy_children.clear();
+            last_proxy_pid = v_pid;
+            child_scan_tick = 0;
+        }
+        if v_pid != 0 && child_scan_tick % 3 == 0 {
+            let children = win32::child_pids(v_pid);
+            proxy_children.retain(|pid, _| children.contains(pid));
+            for cpid in children {
+                proxy_children.entry(cpid).or_insert_with(ProcTracker::new);
+            }
+        }
+        child_scan_tick = child_scan_tick.wrapping_add(1);
+
         let (velocity_cpu_pct, velocity_core_cpu_pct, velocity_ram_bytes, velocity_private_bytes) =
-            sample_proc(v_pid, &mut prev_velocity);
+            match proxy_tracker.sample(v_pid, now) {
+                Some((mut total_dc, dt, mut total_ws, mut total_priv)) => {
+                    for (&cpid, tracker) in proxy_children.iter_mut() {
+                        if let Some((cdc, _cdt, cws, cpriv)) = tracker.sample(cpid, now) {
+                            total_dc += cdc;
+                            total_ws = total_ws.saturating_add(cws);
+                            total_priv = total_priv.saturating_add(cpriv);
+                        }
+                    }
+                    let (s, c) = compute_process_cpu(total_dc, dt, cores);
+                    (
+                        Some(s),
+                        Some(c),
+                        (total_ws > 0).then_some(total_ws),
+                        (total_priv > 0).then_some(total_priv),
+                    )
+                }
+                None => {
+                    proxy_children.clear();
+                    (None, None, None, None)
+                }
+            };
 
         let sample = SysMetrics {
             cpu_pct,
@@ -628,12 +801,15 @@ fn sample_loop(
         };
         *latest.lock().expect("metrics lock") = sample;
 
-        // Sleep in small slices so `stop()` returns promptly.
-        for _ in 0..10 {
+        // Sleep in small slices respecting adaptive interval so `stop()` and
+        // interval changes respond promptly.
+        let mut waited = 0u64;
+        while waited < poll_interval_ms.load(Ordering::Relaxed) {
             if stop.load(Ordering::Relaxed) {
                 break;
             }
             thread::sleep(Duration::from_millis(100));
+            waited += 100;
         }
     }
 }
@@ -642,6 +818,7 @@ fn sample_loop(
 fn sample_loop(
     _drive: Arc<Mutex<char>>,
     _pids: Arc<Mutex<(u32, u32)>>,
+    _poll_interval_ms: Arc<AtomicU64>,
     _latest: Arc<Mutex<SysMetrics>>,
     _stop: Arc<AtomicBool>,
 ) {

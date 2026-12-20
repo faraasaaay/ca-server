@@ -22,10 +22,15 @@ use crate::backend::{
 use crate::component_updates::{
     self, ComponentKind, ComponentReleaseInfo, InstalledComponentMeta,
 };
-use crate::instances::{InstanceEntry, InstanceRegistry};
+use crate::instances::{InstanceEntry, InstanceRegistry, ProxyBackend};
 use crate::metrics::{
     MetricsHistory, MetricsSampler, ServerDiagnostics, SysMetrics, parse_server_diagnostics,
+    update_server_diagnostics,
 };
+
+fn file_mtime(path: &std::path::Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(path).ok().and_then(|m| m.modified().ok())
+}
 use crate::playit_ipc::{ClientRequest, PlayitLifecycle, PlayitSnapshot};
 
 /// Player-management commands sent to Calcite's console.
@@ -198,6 +203,7 @@ pub struct BenchState {
     pub calcite_properties: Option<Properties>,
     pub velocity: Option<VelocityConfig>,
     pub proxy_stack_enabled: bool,
+    pub proxy_backend: ProxyBackend,
     pub tunnel_phase: TunnelPhase,
     pub tunnel_error: Option<String>,
     pub playit_snapshot: PlayitSnapshot,
@@ -272,11 +278,17 @@ pub struct BenchState {
     playit_stopping: bool,
     messages: Receiver<LifecycleMessage>,
     sender: Sender<LifecycleMessage>,
-    /// Byte length of the console text the player list was last parsed from.
-    last_players_parse: usize,
-    /// Stat fingerprint of the log file at the last read, so an unchanged file
-    /// is skipped without reading it.
-    last_log_stat: Option<(u64, Option<std::time::SystemTime>)>,
+    /// Cached readiness entries and JDK path so Overview never walks disk per frame.
+    cached_components: Vec<BenchComponent>,
+    pub cached_java_exe: Option<PathBuf>,
+    /// Incremental log tailing state.
+    last_log_path: Option<PathBuf>,
+    last_log_offset: u64,
+    console_buf: String,
+    unparsed_log_tail: String,
+    online_map: BTreeMap<String, bool>,
+    /// Per-file modification times for ops.json, whitelist.json, banned-players.json, usercache.json.
+    json_mtimes: [Option<std::time::SystemTime>; 4],
     last_playit_rev: u64,
     claim_cancelled: Arc<AtomicBool>,
 }
@@ -291,7 +303,8 @@ impl BenchState {
             .map(|e| e.layout())
             .unwrap_or_else(|| layout.clone());
         let bench_root = active_layout.root().to_path_buf();
-        let proxy_stack_enabled = backend::load_proxy_stack_enabled(&active_layout);
+        let proxy_backend = backend::load_proxy_backend(&active_layout);
+        let proxy_stack_enabled = proxy_backend.is_proxied();
         let component_meta = component_updates::load_component_meta(&active_layout);
         let mut state = Self {
             layout: active_layout,
@@ -306,6 +319,7 @@ impl BenchState {
             calcite_properties: None,
             velocity: None,
             proxy_stack_enabled,
+            proxy_backend,
             tunnel_phase: TunnelPhase::NotInstalled,
             tunnel_error: None,
             playit_snapshot: PlayitSnapshot::default(),
@@ -368,8 +382,14 @@ impl BenchState {
             playit_stopping: false,
             messages,
             sender,
-            last_players_parse: 0,
-            last_log_stat: None,
+            cached_components: Vec::new(),
+            cached_java_exe: None,
+            last_log_path: None,
+            last_log_offset: 0,
+            console_buf: String::new(),
+            unparsed_log_tail: String::new(),
+            online_map: BTreeMap::new(),
+            json_mtimes: [None; 4],
             last_playit_rev: 0,
             claim_cancelled: Arc::new(AtomicBool::new(false)),
         };
@@ -436,24 +456,42 @@ impl BenchState {
         self.ops = backend::ops(&self.layout);
         self.whitelist = backend::whitelist(&self.layout);
         self.banned = backend::banned_players(&self.layout);
+        self.json_mtimes = [
+            file_mtime(&self.layout.calcite_dir().join("ops.json")),
+            file_mtime(&self.layout.calcite_dir().join("whitelist.json")),
+            file_mtime(&self.layout.calcite_dir().join("banned-players.json")),
+            file_mtime(&self.layout.usercache()),
+        ];
         self.backups = backend::list_backups(&self.layout)
             .iter()
             .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_string))
             .collect();
         self.backup_entries = backend::list_backup_entries(&self.layout);
-        self.proxy_stack_enabled = backend::load_proxy_stack_enabled(&self.layout);
+        self.proxy_backend = backend::load_proxy_backend(&self.layout);
+        self.proxy_stack_enabled = self.proxy_backend.is_proxied();
         self.calcite_meta = backend::load_calcite_meta(&self.layout);
+        self.refresh_component_cache();
         self.refresh_playit_secret_status();
         self.refresh_world();
     }
 
-    /// Refresh the world details (expensive folder walk, so it runs on a slow
-    /// cadence and after lifecycle changes).
+    /// Recompute cached readiness entries and `java.exe` location.
+    pub fn refresh_component_cache(&mut self) {
+        self.cached_java_exe = self.layout.find_java();
+        self.cached_components = self.layout.readiness();
+    }
+
+    /// Forward adaptive poll interval to the background metrics sampler.
+    pub fn set_metrics_poll_interval_ms(&self, ms: u64) {
+        self.metrics.set_poll_interval_ms(ms);
+    }
+
+    /// Refresh the world details using a single directory traversal.
     pub fn refresh_world(&mut self) {
-        let (_, world) = backend::resolve_world_dir(&self.layout);
-        self.world_bytes = backend::dir_size(&world);
-        self.world_modified = backend::dir_modified(&world);
-        self.world_details = backend::inspect_world(&self.layout);
+        let (details, total_bytes, newest_mtime) = backend::inspect_world_with_stats(&self.layout);
+        self.world_bytes = total_bytes;
+        self.world_modified = newest_mtime;
+        self.world_details = details;
     }
 
     /// Poll the system metrics sampler. Returns true when a newer sample
@@ -481,10 +519,7 @@ impl BenchState {
     pub fn clear_console(&mut self) {
         match backend::clear_calcite_log(&self.layout, self.phase.is_running()) {
             Ok(note) => {
-                self.console = Arc::from("");
-                self.last_players_parse = 0;
-                self.last_log_stat = None;
-                self.players_online.clear();
+                self.reset_log_state();
                 self.action_error = None;
                 self.action_note = Some(note);
             }
@@ -545,38 +580,119 @@ impl BenchState {
         });
     }
 
-    /// Read the console tail and derived player list. Cheap enough for a
-    /// once-per-second poll: a stat that skips the read when the file has not
-    /// changed, and a bounded file read plus one pass over the text.
-    pub fn poll_logs(&mut self) {
-        let path = backend::console_log_path(&self.layout);
-        let Ok(meta) = std::fs::metadata(&path) else {
-            return;
-        };
-        let stat = (meta.len(), meta.modified().ok());
-        if self.last_log_stat == Some(stat) {
-            return;
-        }
-        self.last_log_stat = Some(stat);
-        let Ok(text) = backend::read_tail(&path, 64 * 1024) else {
-            return;
-        };
-        if text.len() != self.console.len() || text != self.console.as_ref() {
-            self.diagnostics = parse_server_diagnostics(&text);
-            self.console = Arc::from(text);
-            if self.console.len() > self.last_players_parse {
-                self.players_online = backend::parse_online_players(&self.console);
-                self.last_players_parse = self.console.len();
-            }
-            // Player-management commands rewrite ops.json / whitelist.json / banned-players.json;
-            // the files are tiny, so refresh them whenever the log changes.
+    fn reset_log_state(&mut self) {
+        self.console_buf.clear();
+        self.unparsed_log_tail.clear();
+        self.console = Arc::from("");
+        self.last_log_path = None;
+        self.last_log_offset = 0;
+        self.online_map.clear();
+        self.players_online.clear();
+        self.diagnostics = ServerDiagnostics::default();
+    }
+
+    fn refresh_player_jsons_if_changed(&mut self) {
+        let ops_m = file_mtime(&self.layout.calcite_dir().join("ops.json"));
+        if ops_m != self.json_mtimes[0] {
+            self.json_mtimes[0] = ops_m;
             self.ops = backend::ops(&self.layout);
+        }
+        let wl_m = file_mtime(&self.layout.calcite_dir().join("whitelist.json"));
+        if wl_m != self.json_mtimes[1] {
+            self.json_mtimes[1] = wl_m;
             self.whitelist = backend::whitelist(&self.layout);
+        }
+        let ban_m = file_mtime(&self.layout.calcite_dir().join("banned-players.json"));
+        if ban_m != self.json_mtimes[2] {
+            self.json_mtimes[2] = ban_m;
             self.banned = backend::banned_players(&self.layout);
+        }
+        let uc_m = file_mtime(&self.layout.usercache());
+        if uc_m != self.json_mtimes[3] {
+            self.json_mtimes[3] = uc_m;
             self.players_known = std::fs::read_to_string(self.layout.usercache())
+                .ok()
                 .map(|text| backend::parse_usercache(&text))
                 .unwrap_or_default();
         }
+    }
+
+    fn rebuild_players_online(&mut self) {
+        self.players_online = self
+            .online_map
+            .iter()
+            .filter_map(|(name, &is_online)| {
+                is_online.then_some(OnlinePlayer { name: name.clone() })
+            })
+            .collect();
+    }
+
+    /// Incrementally tail the console log using byte offsets and mtime-gated JSON reads.
+    /// Returns `true` when new console content was appended or rotated.
+    pub fn poll_logs(&mut self) -> bool {
+        const MAX_CONSOLE_BYTES: usize = 64 * 1024;
+        let path = backend::console_log_path(&self.layout);
+        let Ok(meta) = std::fs::metadata(&path) else {
+            return false;
+        };
+        let file_len = meta.len();
+        let same_path = self.last_log_path.as_deref() == Some(path.as_path());
+        if same_path && file_len == self.last_log_offset {
+            return false;
+        }
+
+        if !same_path
+            || file_len < self.last_log_offset
+            || file_len.saturating_sub(self.last_log_offset) > MAX_CONSOLE_BYTES as u64
+        {
+            let Ok(text) = backend::read_tail(&path, MAX_CONSOLE_BYTES as u64) else {
+                return false;
+            };
+            self.last_log_path = Some(path);
+            self.last_log_offset = file_len;
+            self.online_map.clear();
+            backend::update_online_players(&mut self.online_map, &text);
+            self.rebuild_players_online();
+            self.diagnostics = parse_server_diagnostics(&text);
+            self.unparsed_log_tail.clear();
+            self.console_buf = text;
+            self.console = Arc::from(self.console_buf.as_str());
+            self.refresh_player_jsons_if_changed();
+            return true;
+        }
+
+        let delta = file_len - self.last_log_offset;
+        let Ok(chunk) = backend::read_from_offset(&path, self.last_log_offset, delta) else {
+            return false;
+        };
+        if chunk.is_empty() {
+            return false;
+        }
+        self.last_log_offset = file_len;
+
+        // Parse only complete newline-terminated lines incrementally.
+        self.unparsed_log_tail.push_str(&chunk);
+        if let Some(last_nl) = self.unparsed_log_tail.rfind('\n') {
+            let complete = &self.unparsed_log_tail[..=last_nl];
+            update_server_diagnostics(&mut self.diagnostics, complete);
+            backend::update_online_players(&mut self.online_map, complete);
+            self.rebuild_players_online();
+            let rest = self.unparsed_log_tail[last_nl + 1..].to_string();
+            self.unparsed_log_tail = rest;
+        }
+
+        self.console_buf.push_str(&chunk);
+        if self.console_buf.len() > MAX_CONSOLE_BYTES {
+            let cut = self.console_buf.len() - MAX_CONSOLE_BYTES;
+            let trim_at = self.console_buf[cut..]
+                .find('\n')
+                .map(|ix| cut + ix + 1)
+                .unwrap_or(cut);
+            self.console_buf.drain(..trim_at);
+        }
+        self.console = Arc::from(self.console_buf.as_str());
+        self.refresh_player_jsons_if_changed();
+        true
     }
 
     /// Drain lifecycle messages from background workers, updating the phase.
@@ -735,7 +851,7 @@ impl BenchState {
                             self.layout = new_layout;
                             self.registry.update_active_root(self.layout.root());
                             self.metrics.set_bench_root(self.layout.root());
-                            self.last_log_stat = None;
+                            self.reset_log_state();
                             self.last_playit_rev = 0;
                             self.playit_snapshot = PlayitSnapshot::default();
                             self.selected_log = None;
@@ -946,6 +1062,7 @@ impl BenchState {
                         Ok(meta) => {
                             self.component_meta.insert(kind, meta);
                             self.component_errors.remove(&kind);
+                            self.refresh_component_cache();
                             self.action_note = Some(format!("{} updated.", kind.label()));
                             self.tunnel_phase = self.initial_tunnel_phase();
                         }
@@ -1026,15 +1143,12 @@ impl BenchState {
         let _ = BenchLayout::save_bench_root(&entry.root);
 
         self.layout = entry.layout();
-        self.proxy_stack_enabled = backend::load_proxy_stack_enabled(&self.layout);
+        self.proxy_backend = backend::load_proxy_backend(&self.layout);
+        self.proxy_stack_enabled = self.proxy_backend.is_proxied();
         self.prefs.velocity_heap_mb = entry.velocity_heap_mb;
         self.metrics.set_bench_root(self.layout.root());
         self.component_meta = component_updates::load_component_meta(&self.layout);
-        self.console = Arc::<str>::from("");
-        self.players_online.clear();
-        self.diagnostics = ServerDiagnostics::default();
-        self.last_players_parse = 0;
-        self.last_log_stat = None;
+        self.reset_log_state();
         self.error = None;
         self.action_error = None;
         self.action_note = None;
@@ -1056,7 +1170,7 @@ impl BenchState {
         name: String,
         base_dir: Option<PathBuf>,
         calcite_version: Option<String>,
-        proxy_enabled: bool,
+        proxy_backend: ProxyBackend,
         seed: &str,
         gamemode: &str,
         difficulty: &str,
@@ -1069,21 +1183,18 @@ impl BenchState {
             name,
             base_dir,
             calcite_version,
-            proxy_enabled,
+            proxy_backend,
             seed,
             gamemode,
             difficulty,
             heap,
         )?;
         self.layout = entry.layout();
-        self.proxy_stack_enabled = proxy_enabled;
+        self.proxy_backend = proxy_backend;
+        self.proxy_stack_enabled = proxy_backend.is_proxied();
         self.metrics.set_bench_root(self.layout.root());
         self.component_meta = component_updates::load_component_meta(&self.layout);
-        self.console = Arc::<str>::from("");
-        self.players_online.clear();
-        self.diagnostics = ServerDiagnostics::default();
-        self.last_players_parse = 0;
-        self.last_log_stat = None;
+        self.reset_log_state();
         self.error = None;
         self.refresh_static();
         self.phase = Phase::NeedsSetup;
@@ -1181,6 +1292,12 @@ impl BenchState {
             count += 1;
         }
         for kind in ComponentKind::ALL {
+            if kind.is_velocity_only() && self.proxy_backend != ProxyBackend::Velocity {
+                continue;
+            }
+            if kind == ComponentKind::Gate && self.proxy_backend != ProxyBackend::Gate {
+                continue;
+            }
             if self.is_component_update_available(kind) {
                 count += 1;
             }
@@ -1382,12 +1499,16 @@ impl BenchState {
         self.error = None;
         self.phase = Phase::Starting;
         let layout = self.layout.clone();
-        let proxy_enabled = self.proxy_stack_enabled;
+        let proxy_backend = self.proxy_backend;
         let velocity_heap_mb = self.prefs.velocity_heap_mb;
         let sender = self.sender.clone();
         let bench = Arc::clone(&self.bench);
         thread::spawn(move || {
-            let result = match RunningBench::start_with_options(&layout, proxy_enabled, velocity_heap_mb) {
+            let result = match RunningBench::start_with_backend(
+                &layout,
+                proxy_backend,
+                velocity_heap_mb,
+            ) {
                 Ok(running) => {
                     let pids = running.pids();
                     *bench.lock().expect("bench lock") = Some(running);
@@ -1428,7 +1549,7 @@ impl BenchState {
         self.error = None;
         self.phase = Phase::Starting;
         let layout = self.layout.clone();
-        let proxy_enabled = self.proxy_stack_enabled;
+        let proxy_backend = self.proxy_backend;
         let velocity_heap_mb = self.prefs.velocity_heap_mb;
         let sender = self.sender.clone();
         let bench = Arc::clone(&self.bench);
@@ -1439,7 +1560,11 @@ impl BenchState {
             }
             .map(|()| (0, None));
             if result.is_ok() {
-                result = match RunningBench::start_with_options(&layout, proxy_enabled, velocity_heap_mb) {
+                result = match RunningBench::start_with_backend(
+                    &layout,
+                    proxy_backend,
+                    velocity_heap_mb,
+                ) {
                     Ok(running) => {
                         let pids = running.pids();
                         *bench.lock().expect("bench lock") = Some(running);
@@ -1917,13 +2042,19 @@ impl BenchState {
         });
     }
 
-    /// Turn Velocity and Geyser/Floodgate on or off together (Bedrock support vs
-    /// Java-only direct mode). Playit.gg is controlled independently.
-    pub fn set_proxy_stack_enabled(&mut self, enabled: bool) {
+    /// Switch the active instance's proxy backend (`Direct`, `Gate`, or `Velocity`).
+    pub fn set_proxy_backend(&mut self, next_backend: ProxyBackend) {
         if self.phase.is_busy() || self.setting_up || self.moving || self.calcite_updating {
             return;
         }
+        let enabled = next_backend.is_proxied();
         let was_running = self.phase.is_running();
+        let heap = self.prefs.velocity_heap_mb;
+        if let Some(active) = self.registry.active_mut() {
+            active.proxy_backend = next_backend;
+            active.proxy_enabled = enabled;
+            let _ = self.registry.save();
+        }
         if was_running {
             self.restarting = true;
             self.phase = Phase::Starting;
@@ -1937,8 +2068,8 @@ impl BenchState {
                     None => Ok(()),
                 };
                 let result = stop_res
-                    .and_then(|()| backend::apply_proxy_stack_mode(&layout, enabled))
-                    .and_then(|()| RunningBench::start_with_mode(&layout, enabled))
+                    .and_then(|()| backend::apply_proxy_backend_mode(&layout, next_backend))
+                    .and_then(|()| RunningBench::start_with_backend(&layout, next_backend, heap))
                     .map(|running| {
                         let pids = running.pids();
                         *bench.lock().expect("bench lock") = Some(running);
@@ -1947,29 +2078,39 @@ impl BenchState {
                 let _ = sender.send(LifecycleMessage::StackToggleDone(result));
             });
         } else {
-            let result = backend::apply_proxy_stack_mode(&self.layout, enabled);
-            match result {
+            match backend::apply_proxy_backend_mode(&self.layout, next_backend) {
                 Ok(()) => {
+                    self.proxy_backend = next_backend;
                     self.proxy_stack_enabled = enabled;
                     self.refresh_static();
                     self.config_reload_pending = true;
-                    self.phase = if self.layout.is_ready_for_mode(enabled) {
+                    self.phase = if self.layout.is_ready_for_backend(next_backend) {
                         Phase::Stopped
                     } else {
                         Phase::NeedsSetup
                     };
                     self.error = None;
-                    self.action_note = Some(if enabled {
-                        "Velocity & Geyser enabled (Java + Bedrock).".to_string()
-                    } else {
-                        "Velocity & Geyser turned off (Java-only direct mode).".to_string()
-                    });
+                    self.action_note = Some(format!("Switched proxy backend to {}.", next_backend.label()));
                 }
                 Err(err) => {
                     self.error = Some(err);
                 }
             }
         }
+    }
+
+    /// Turn proxy/Bedrock stack on or off (uses `Gate` if currently `Direct` or keeps active proxy).
+    pub fn set_proxy_stack_enabled(&mut self, enabled: bool) {
+        let next = if enabled {
+            if self.proxy_backend == ProxyBackend::Direct {
+                ProxyBackend::Gate
+            } else {
+                self.proxy_backend
+            }
+        } else {
+            ProxyBackend::Direct
+        };
+        self.set_proxy_backend(next);
     }
 
     pub fn setup(&mut self) {
@@ -1982,9 +2123,10 @@ impl BenchState {
         self.setup_step = "Starting".into();
         self.setup_detail = "Preparing the bench folder…".into();
         let layout = self.layout.clone();
+        let proxy_backend = self.proxy_backend;
         let sender = self.sender.clone();
         thread::spawn(move || {
-            let result = backend::setup_bench(&layout, &mut |progress| {
+            let result = backend::setup_bench_for_backend(&layout, proxy_backend, &mut |progress| {
                 let _ = sender.send(LifecycleMessage::Setup(progress));
             });
             let _ = sender.send(LifecycleMessage::SetupDone(result));
@@ -2147,8 +2289,8 @@ impl BenchState {
         self.setting_up
     }
 
-    pub fn components(&self) -> Vec<BenchComponent> {
-        self.layout.readiness()
+    pub fn components(&self) -> &[BenchComponent] {
+        &self.cached_components
     }
 
     pub fn take_config_reloaded(&mut self) -> bool {

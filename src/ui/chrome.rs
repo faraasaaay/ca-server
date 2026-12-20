@@ -17,17 +17,17 @@ impl CalciteApp {
             .map(|e| e.name.clone())
             .unwrap_or_else(|| "Main Server".to_string());
         let active_sub = {
-            let ver = self
-                .state
-                .calcite_meta
-                .as_ref()
-                .map(|m| m.version.as_str())
-                .filter(|v| !v.is_empty());
-            match (ver, self.state.proxy_stack_enabled) {
-                (Some(v), true) => format!("Calcite {v} · Proxy"),
-                (Some(v), false) => format!("Calcite {v} · Direct"),
-                (None, true) => "Proxy mode".to_string(),
-                (None, false) => "Direct mode".to_string(),
+            let (ver, mode_label) = (
+                self.state
+                    .calcite_meta
+                    .as_ref()
+                    .map(|m| m.version.as_str())
+                    .filter(|v| !v.is_empty()),
+                self.state.proxy_backend.label(),
+            );
+            match ver {
+                Some(v) => format!("Calcite {v} · {mode_label}"),
+                None => mode_label.to_string(),
             }
         };
 
@@ -423,11 +423,7 @@ impl CalciteApp {
     pub(super) fn render_footer(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let phase = self.state.phase.label();
         let online = self.state.players_online.len();
-        let mode = if self.state.proxy_stack_enabled {
-            "Velocity + Geyser"
-        } else {
-            "Direct"
-        };
+        let mode = self.state.proxy_backend.label();
         StatusBar::new().left(
             h_flex()
                 .gap_3()

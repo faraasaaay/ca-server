@@ -3,7 +3,7 @@
 //! Console Actions, and Quick Commands.
 
 use super::*;
-use calcite_server::instances::allocate_ports;
+use calcite_server::instances::{ProxyBackend, allocate_ports};
 
 impl CalciteApp {
     pub(super) fn switch_instance_ui(
@@ -14,7 +14,7 @@ impl CalciteApp {
     ) {
         match self.state.switch_instance(id) {
             Ok(()) => {
-                self.config_controls = build_config_controls(&self.state, window, cx);
+                self.reload_config_controls(window, cx);
                 let target_ver = self
                     .state
                     .target_calcite_version()
@@ -150,6 +150,7 @@ impl CalciteApp {
             InputState::new(window, cx).placeholder("latest (or e.g. 26.3, 26.4)")
         });
         let seed_input = cx.new(|cx| InputState::new(window, cx).placeholder("Optional world seed"));
+        let selected_backend = cx.new(|_| ProxyBackend::Gate);
         let (vel_p, cal_p, geyser_p, _) = allocate_ports(&self.state.registry);
         let entity = cx.entity().clone();
 
@@ -157,6 +158,8 @@ impl CalciteApp {
             let n_in = name_input.clone();
             let v_in = ver_input.clone();
             let s_in = seed_input.clone();
+            let b_state = selected_backend.clone();
+            let current_backend = *selected_backend.read(cx);
             let e_create = entity.clone();
 
             dialog
@@ -187,6 +190,32 @@ impl CalciteApp {
                         .child(
                             v_flex()
                                 .gap_1()
+                                .child(Label::new("Proxy & Bedrock backend"))
+                                .child(
+                                    h_flex().gap_1().flex_wrap().children(
+                                        [ProxyBackend::Gate, ProxyBackend::Velocity, ProxyBackend::Direct]
+                                            .into_iter()
+                                            .map(|b| {
+                                                let st = selected_backend.clone();
+                                                Button::new(format!("new-inst-backend-{}", b.id()))
+                                                    .label(b.label())
+                                                    .xsmall()
+                                                    .outline()
+                                                    .selected(current_backend == b)
+                                                    .on_click(move |_, window, cx| {
+                                                        st.update(cx, |slot, cx| {
+                                                            *slot = b;
+                                                            cx.notify();
+                                                        });
+                                                        window.refresh();
+                                                    })
+                                            }),
+                                    ),
+                                ),
+                        )
+                        .child(
+                            v_flex()
+                                .gap_1()
                                 .child(Label::new("World seed (optional)"))
                                 .child(Input::new(&seed_input).w_full()),
                         )
@@ -195,7 +224,7 @@ impl CalciteApp {
                                 .text_xs()
                                 .text_color(cx.theme().muted_foreground)
                                 .child(format!(
-                                    "Auto-assigned ports: Velocity {vel_p} · Calcite {cal_p} · Bedrock UDP {geyser_p}. JDK 25 and Playit.gg are shared automatically."
+                                    "Auto-assigned ports: Proxy {vel_p} · Calcite {cal_p} · Bedrock UDP {geyser_p}. Gate requires zero JDK; Playit.gg is shared automatically."
                                 )),
                         ),
                 )
@@ -215,20 +244,20 @@ impl CalciteApp {
                                     let name = n_in.read(cx).value().to_string();
                                     let ver = v_in.read(cx).value().trim().to_string();
                                     let seed = s_in.read(cx).value().to_string();
+                                    let backend = *b_state.read(cx);
                                     e_create.update(cx, |app, cx| {
                                         let ver_opt = (!ver.is_empty()).then_some(ver);
                                         match app.state.create_instance(
                                             name,
                                             None,
                                             ver_opt,
-                                            app.state.proxy_stack_enabled,
+                                            backend,
                                             &seed,
                                             "survival",
                                             "normal",
                                         ) {
                                             Ok(entry) => {
-                                                app.config_controls =
-                                                    build_config_controls(&app.state, window, cx);
+                                                app.reload_config_controls(window, cx);
                                                 window.close_dialog(cx);
                                                 window.push_notification(
                                                     Notification::success(format!(
@@ -295,7 +324,7 @@ impl CalciteApp {
                                         e_c.update(cx, |app, cx| {
                                             match app.state.delete_instance(&id_c, false) {
                                                 Ok(()) => {
-                                                    app.config_controls = build_config_controls(&app.state, window, cx);
+                                                    app.reload_config_controls(window, cx);
                                                     window.push_notification(Notification::success("Removed from list"), cx);
                                                 }
                                                 Err(err) => window.push_notification(Notification::error(err), cx),
@@ -317,7 +346,7 @@ impl CalciteApp {
                                         e_c.update(cx, |app, cx| {
                                             match app.state.delete_instance(&id_c, true) {
                                                 Ok(()) => {
-                                                    app.config_controls = build_config_controls(&app.state, window, cx);
+                                                    app.reload_config_controls(window, cx);
                                                     window.push_notification(Notification::success("Instance deleted"), cx);
                                                 }
                                                 Err(err) => window.push_notification(Notification::error(err), cx),
@@ -339,13 +368,15 @@ impl CalciteApp {
     ) {
         let entity = cx.entity().clone();
         let running = self.state.phase.is_running();
-        let proxy_enabled = self.state.proxy_stack_enabled;
+        let current_backend = self.state.proxy_backend;
         let busy = self.state.phase.is_busy() || self.state.moving;
 
         window.open_dialog(cx, move |dialog, _window, _cx| {
             let e_save = entity.clone();
             let e_bak = entity.clone();
-            let e_mode = entity.clone();
+            let e_gate = entity.clone();
+            let e_vel = entity.clone();
+            let e_dir = entity.clone();
             let e_setup = entity.clone();
             let e_open = entity.clone();
             let e_inst = entity.clone();
@@ -385,21 +416,25 @@ impl CalciteApp {
                                 }),
                         )
                         .child(
-                            Button::new("hdr-act-mode")
-                                .label(if proxy_enabled {
-                                    "Switch to Direct Mode (disable Velocity + Geyser)"
-                                } else {
-                                    "Enable Velocity + Geyser (Bedrock support)"
-                                })
-                                .outline()
-                                .w_full()
-                                .disabled(busy)
-                                .on_click(move |_, window, cx| {
-                                    window.close_dialog(cx);
-                                    e_mode.update(cx, |app, cx| {
-                                        app.on_toggle_proxy_stack(!proxy_enabled, window, cx);
-                                    });
-                                }),
+                            h_flex().w_full().gap_1p5().children([
+                                (ProxyBackend::Gate, "Gate", e_gate),
+                                (ProxyBackend::Velocity, "Velocity", e_vel),
+                                (ProxyBackend::Direct, "Direct", e_dir),
+                            ].into_iter().map(|(b, label, e)| {
+                                Button::new(format!("hdr-act-backend-{}", b.id()))
+                                    .label(label)
+                                    .flex_1()
+                                    .outline()
+                                    .small()
+                                    .selected(current_backend == b)
+                                    .disabled(busy || current_backend == b)
+                                    .on_click(move |_, window, cx| {
+                                        window.close_dialog(cx);
+                                        e.update(cx, |app, cx| {
+                                            app.on_set_proxy_backend(b, window, cx);
+                                        });
+                                    })
+                            })),
                         )
                         .child(
                             Button::new("hdr-act-setup")
@@ -446,13 +481,13 @@ impl CalciteApp {
 
     pub(super) fn open_console_actions_dialog(
         &mut self,
-        visible_text: String,
-        scroll: ScrollHandle,
+        scroll: VirtualListScrollHandle,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let entity = cx.entity().clone();
         let running = self.state.phase.is_running();
+        let has_rows = !self.console_cache.rows.is_empty();
 
         window.open_dialog(cx, move |dialog, _window, _cx| {
             let e_copy = entity.clone();
@@ -460,7 +495,6 @@ impl CalciteApp {
             let e_tps = entity.clone();
             let e_health = entity.clone();
             let e_upd = entity.clone();
-            let text_c = visible_text.clone();
             let scroll_c = scroll.clone();
 
             dialog
@@ -475,11 +509,12 @@ impl CalciteApp {
                                 .icon(IconName::Copy)
                                 .outline()
                                 .w_full()
-                                .disabled(text_c.is_empty())
+                                .disabled(!has_rows)
                                 .on_click(move |_, window, cx| {
                                     window.close_dialog(cx);
                                     e_copy.update(cx, |app, cx| {
-                                        app.copy_text("console output", text_c.clone(), window, cx);
+                                        let text = app.visible_console_text(cx);
+                                        app.copy_text("console output", text, window, cx);
                                     });
                                 }),
                         )

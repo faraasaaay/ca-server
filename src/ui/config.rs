@@ -5,7 +5,7 @@ use super::*;
 
 impl CalciteApp {
     pub(super) fn render_config(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let dirty_count = self.dirty_config_count(cx);
+        let dirty_count = self.config_dirty_count;
         let search = self
             .config_search_input
             .read(cx)
@@ -83,7 +83,21 @@ impl CalciteApp {
                     .items_center()
                     .justify_between()
                     .child(div().font_semibold().child(*section))
-                    .child(muted(format!("{} keys", fields.len()), cx)),
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .when(*section == "Performance", |row| {
+                                row.child(
+                                    Button::new("cfg-optimize-low-lag")
+                                        .label("Optimize for low lag")
+                                        .outline()
+                                        .xsmall()
+                                        .on_click(cx.listener(Self::open_optimize_low_lag_dialog)),
+                                )
+                            })
+                            .child(muted(format!("{} keys", fields.len()), cx)),
+                    ),
             );
             for (row_ix, (field, ix)) in fields.into_iter().enumerate() {
                 if row_ix > 0 {
@@ -249,6 +263,7 @@ impl CalciteApp {
                         if let Some(ConfigControl::Bool(slot)) = this.config_controls.get_mut(ix) {
                             *slot = *checked;
                         }
+                        this.recompute_config_dirty(cx);
                         cx.notify();
                     }))
                     .into_any_element()
@@ -272,6 +287,7 @@ impl CalciteApp {
                                 {
                                     *slot = opt_ix;
                                 }
+                                this.recompute_config_dirty(cx);
                                 cx.notify();
                             }))
                     }))
@@ -294,5 +310,144 @@ impl CalciteApp {
                     .justify_end()
                     .child(control),
             )
+    }
+
+    fn low_lag_preset_changes(&self, cx: &App) -> Vec<(&'static str, String, String)> {
+        let workers = backend::recommended_chunk_workers().to_string();
+        let mut targets: Vec<(&'static str, String)> = vec![
+            ("view-distance", "8".to_string()),
+            ("simulation-distance", "6".to_string()),
+            ("entity-broadcast-range-percentage", "80".to_string()),
+            ("region-file-compression", "lz4".to_string()),
+            ("calcite-chunk-workers", workers),
+        ];
+        if self.state.proxy_stack_enabled {
+            targets.push(("network-compression-threshold", "-1".to_string()));
+        }
+        let mut diffs = Vec::new();
+        for (key, desired) in targets {
+            let Some(ix) = CONFIG_FIELDS.iter().position(|f| f.key == key) else {
+                continue;
+            };
+            let current = match &self.config_controls[ix] {
+                ConfigControl::Text(input) => input.read(cx).value().to_string(),
+                ConfigControl::Bool(v) => v.to_string(),
+                ConfigControl::Choice(opt_ix) => CONFIG_FIELDS[ix]
+                    .options
+                    .get(*opt_ix)
+                    .copied()
+                    .unwrap_or(CONFIG_FIELDS[ix].default)
+                    .to_string(),
+            };
+            if current != desired {
+                diffs.push((key, current, desired));
+            }
+        }
+        diffs
+    }
+
+    fn open_optimize_low_lag_dialog(
+        &mut self,
+        _: &ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let diffs = self.low_lag_preset_changes(cx);
+        if diffs.is_empty() {
+            window.push_notification(
+                Notification::info("Already using recommended low-lag settings"),
+                cx,
+            );
+            return;
+        }
+        let entity = cx.entity().clone();
+        window.open_dialog(cx, move |dialog, _window, cx| {
+            let e_apply = entity.clone();
+            let diff_rows = diffs.clone();
+            let mut body = v_flex().w_full().min_w_0().gap_2().child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .whitespace_normal()
+                    .child("Applies these tuned defaults without touching seed, world name, gamemode, or whitelist. Review and click Save afterwards to write to disk."),
+            );
+            for (key, old_v, new_v) in &diff_rows {
+                let old_disp = if old_v.is_empty() { "auto" } else { old_v.as_str() };
+                body = body.child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_xs()
+                                .child(*key),
+                        )
+                        .child(
+                            div()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_xs()
+                                .text_color(cx.theme().primary)
+                                .child(format!("{old_disp} → {new_v}")),
+                        ),
+                );
+            }
+            dialog
+                .title("Optimize for low lag")
+                .child(body)
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("opt-low-lag-cancel")
+                                .label("Cancel")
+                                .outline()
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("opt-low-lag-apply")
+                                .label("Apply preset")
+                                .primary()
+                                .on_click(move |_, window, cx| {
+                                    let changes = diff_rows.clone();
+                                    window.close_dialog(cx);
+                                    e_apply.update(cx, |app, cx| {
+                                        for (key, _, desired) in changes {
+                                            if let Some(ix) =
+                                                CONFIG_FIELDS.iter().position(|f| f.key == key)
+                                            {
+                                                match &mut app.config_controls[ix] {
+                                                    ConfigControl::Text(input) => {
+                                                        input.update(cx, |s, cx| {
+                                                            s.set_value(desired, window, cx);
+                                                        });
+                                                    }
+                                                    ConfigControl::Bool(slot) => {
+                                                        *slot = desired == "true";
+                                                    }
+                                                    ConfigControl::Choice(slot) => {
+                                                        if let Some(opt_ix) = CONFIG_FIELDS[ix]
+                                                            .options
+                                                            .iter()
+                                                            .position(|o| *o == desired)
+                                                        {
+                                                            *slot = opt_ix;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        app.recompute_config_dirty(cx);
+                                        app.saved_note = Some(
+                                            "Low-lag preset applied — click Save to persist."
+                                                .to_string(),
+                                        );
+                                        cx.notify();
+                                    });
+                                }),
+                        ),
+                )
+        });
     }
 }

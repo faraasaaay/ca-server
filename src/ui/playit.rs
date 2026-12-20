@@ -1,4 +1,4 @@
-﻿use super::*;
+use super::*;
 
 impl CalciteApp {
     pub(super) fn render_playit(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -597,6 +597,66 @@ impl CalciteApp {
                                         .whitespace_normal()
                                         .child(log_body),
                                 )
+                            }),
+                    )
+                    .child(
+                        panel(cx)
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(div().font_semibold().child("Latency & diagnostics"))
+                                            .child(muted("Check closest Playit.gg region", cx)),
+                                    )
+                                    .child(
+                                        Button::new("playit-open-ping")
+                                            .label("ping.gl.ply.gg")
+                                            .icon(IconName::ExternalLink)
+                                            .outline()
+                                            .xsmall()
+                                            .on_click(|_, _, cx| {
+                                                cx.open_url("http://ping.gl.ply.gg");
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(muted(
+                                        "Regional datacenter pinning requires Playit Premium.",
+                                        cx,
+                                    ))
+                                    .child(
+                                        Button::new("playit-toggle-net-tips")
+                                            .label(if self.playit_show_net_tips {
+                                                "Hide network tips"
+                                            } else {
+                                                "Network tips"
+                                            })
+                                            .ghost()
+                                            .xsmall()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.playit_show_net_tips =
+                                                    !this.playit_show_net_tips;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            )
+                            .when(self.playit_show_net_tips, |col| {
+                                col.child(Separator::horizontal().color(cx.theme().border))
+                                    .child(muted("• Use wired Ethernet on the host PC to avoid Bedrock UDP 19132 jitter and timeouts.", cx).whitespace_normal())
+                                    .child(muted("• Keep Calcite network-compression-threshold = -1 when behind a proxy to avoid double compression.", cx).whitespace_normal())
+                                    .child(muted("• Lower view-distance (e.g. 6–8) if chunk loading saturates your home upload bandwidth.", cx).whitespace_normal())
+                                    .child(muted("• Enable router QoS / SQM (CAKE or fq_codel) if downloads cause ping spikes.", cx).whitespace_normal())
                             }),
                     ),
             )

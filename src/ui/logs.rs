@@ -1,16 +1,99 @@
-﻿use super::*;
+//! Virtualized Logs viewer with cached filtered rows and lazy clipboard join.
+
+use std::rc::Rc;
+
+use super::*;
+use gpui_kit::component::scroll::Scrollbar;
+use gpui_kit::component::v_virtual_list;
 
 impl CalciteApp {
-    pub(super) fn render_logs(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let files = backend::list_log_files(&self.state.layout);
-        let selected = self.state.selected_log.clone();
-        let raw_text = self.state.log_text.clone();
-        let search = self
+    pub(super) fn ensure_logs_cache(&mut self, cx: &App) {
+        let selected = &self.state.selected_log;
+        let raw_text = &self.state.log_text;
+        let query = self
             .log_search_input
             .read(cx)
             .value()
             .trim()
             .to_lowercase();
+        let wrap = self.log_wrap;
+        let rem_px = f32::from(self.ui_density.font_size());
+        let rem_bits = rem_px.to_bits();
+        let wrap_cols = if wrap {
+            let vp_w = f32::from(self.log_scroll.bounds().size.width);
+            let scale = (rem_px / 14.0).max(0.7);
+            if vp_w > 80.0 {
+                (((vp_w - 28.0) / (7.8 * scale)).floor() as usize).clamp(40, 240)
+            } else {
+                100
+            }
+        } else {
+            0
+        };
+
+        let cache = &self.logs_cache;
+        if &cache.selected == selected
+            && Arc::ptr_eq(&cache.source, raw_text)
+            && cache.query == query
+            && cache.wrap == wrap
+            && cache.wrap_cols == wrap_cols
+            && cache.rem_bits == rem_bits
+        {
+            return;
+        }
+
+        let rows: Vec<SharedString> = raw_text
+            .lines()
+            .filter(|line| query.is_empty() || line.to_lowercase().contains(&query))
+            .map(|line| SharedString::from(line.to_string()))
+            .collect();
+
+        let scale = (rem_px / 14.0).max(0.7);
+        let row_h = px(20.0 * scale);
+        let mut max_len = 0usize;
+        let mut max_len_ix = 0usize;
+        let mut sizes = Vec::with_capacity(rows.len());
+        for (ix, line) in rows.iter().enumerate() {
+            let chars = line.chars().count();
+            if chars > max_len {
+                max_len = chars;
+                max_len_ix = ix;
+            }
+            let h = if wrap && wrap_cols > 0 {
+                let wrapped = ((chars + wrap_cols - 1) / wrap_cols).max(1) as f32;
+                px(wrapped * 20.0 * scale)
+            } else {
+                row_h
+            };
+            sizes.push(size(px(0.0), h));
+        }
+
+        self.logs_cache = CachedLogView {
+            selected: selected.clone(),
+            source: Arc::clone(raw_text),
+            query,
+            wrap,
+            wrap_cols,
+            rem_bits,
+            rows,
+            sizes: Rc::new(sizes),
+            max_len_ix,
+        };
+    }
+
+    pub(super) fn visible_log_text(&mut self, cx: &App) -> String {
+        self.ensure_logs_cache(cx);
+        self.logs_cache
+            .rows
+            .iter()
+            .map(|s| s.as_ref())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    pub(super) fn render_logs(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let files = backend::list_log_files(&self.state.layout);
+        let selected = self.state.selected_log.clone();
         let wrap = self.log_wrap;
         let logs_folder = self.state.layout.logs_dir();
 
@@ -19,12 +102,12 @@ impl CalciteApp {
                 || (*path == self.state.layout.latest_log() && !self.state.phase.is_running())
         });
 
-        let filtered_lines: Vec<String> = raw_text
-            .lines()
-            .filter(|line| search.is_empty() || line.to_lowercase().contains(&search))
-            .map(str::to_string)
-            .collect();
-        let visible_text = filtered_lines.join("\n");
+        self.ensure_logs_cache(cx);
+        let row_count = self.logs_cache.rows.len();
+        let sizes = Rc::clone(&self.logs_cache.sizes);
+        let max_len_ix = self.logs_cache.max_len_ix;
+        let has_rows = row_count > 0;
+        let mono_font = cx.theme().mono_font_family.clone();
 
         v_flex()
             .size_full()
@@ -34,7 +117,7 @@ impl CalciteApp {
             .p_5()
             .child(page_header(
                 "Logs",
-                "Inspect captured Calcite, Velocity and Playit.gg log files",
+                "Inspect captured Calcite, Proxy and Playit.gg log files",
                 h_flex()
                     .gap_2()
                     .flex_wrap()
@@ -56,9 +139,10 @@ impl CalciteApp {
                             .icon(IconName::Copy)
                             .outline()
                             .small()
-                            .disabled(visible_text.is_empty())
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.copy_text("log contents", visible_text.clone(), window, cx);
+                            .disabled(!has_rows)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let text = this.visible_log_text(cx);
+                                this.copy_text("log contents", text, window, cx);
                             })),
                     )
                     .child(
@@ -214,24 +298,17 @@ impl CalciteApp {
                     )
                     .child(
                         div()
-                            .id("log-text")
+                            .relative()
                             .flex_1()
                             .min_w_0()
                             .h_full()
                             .min_h_0()
-                            .map(|area| {
-                                if wrap {
-                                    area.overflow_y_scrollbar()
-                                } else {
-                                    area.overflow_scrollbar()
-                                }
-                            })
                             .p_3()
                             .rounded(cx.theme().radius)
                             .border_1()
                             .border_color(cx.theme().border)
                             .bg(cx.theme().muted)
-                            .font_family(cx.theme().mono_font_family.clone())
+                            .font_family(mono_font)
                             .text_sm()
                             .when(self.state.selected_log.is_none(), |area| {
                                 area.child(empty_state(
@@ -243,28 +320,40 @@ impl CalciteApp {
                                 ))
                             })
                             .when(
-                                self.state.selected_log.is_some() && filtered_lines.is_empty(),
+                                self.state.selected_log.is_some() && !has_rows,
                                 |area| area.child(muted("Log is empty or no lines match.", cx)),
                             )
-                            .when(!filtered_lines.is_empty(), |area| {
-                                area.child(
-                                    v_flex()
-                                        .w_full()
-                                        .min_w_0()
-                                        .gap_0p5()
-                                        .children(filtered_lines.into_iter().map(|line| {
-                                            div()
-                                                .w_full()
-                                                .min_w_0()
-                                                .when(wrap, |d| d.whitespace_normal())
-                                                .when(!wrap, |d| d.whitespace_nowrap())
-                                                .child(line)
-                                        })),
+                            .when(has_rows, |area| {
+                                let list = v_virtual_list(
+                                    cx.entity().clone(),
+                                    "logs-vlist",
+                                    sizes,
+                                    move |this, range, _window, _cx| {
+                                        let wrap = this.log_wrap;
+                                        let end = range.end.min(this.logs_cache.rows.len());
+                                        let start = range.start.min(end);
+                                        this.logs_cache.rows[start..end]
+                                            .iter()
+                                            .map(|line| {
+                                                div()
+                                                    .w_full()
+                                                    .min_w_0()
+                                                    .when(wrap, |d| d.whitespace_normal())
+                                                    .when(!wrap, |d| d.whitespace_nowrap())
+                                                    .child(line.clone())
+                                            })
+                                            .collect::<Vec<_>>()
+                                    },
                                 )
+                                .size_full()
+                                .track_scroll(&self.log_scroll)
+                                .when(!wrap && max_len_ix < row_count, |l| {
+                                    l.with_item_to_measure_index(max_len_ix)
+                                });
+                                area.child(list)
+                                    .child(Scrollbar::vertical(&self.log_scroll))
                             }),
                     ),
             )
     }
 }
-
-

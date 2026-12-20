@@ -6,7 +6,7 @@ use super::*;
 use calcite_server::app_prefs::app_data_root;
 use calcite_server::app_update;
 use calcite_server::component_updates::ComponentKind;
-use calcite_server::instances;
+use calcite_server::instances::{self, ProxyBackend};
 
 impl CalciteApp {
     pub(super) fn render_settings(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -180,8 +180,14 @@ impl CalciteApp {
                 cx,
             ));
 
-        // --- Velocity, Geyser, Floodgate, Playit.gg ---
+        // --- Gate, Velocity, Geyser, Floodgate, Playit.gg ---
         for kind in ComponentKind::ALL {
+            if kind.is_velocity_only() && self.state.proxy_backend != ProxyBackend::Velocity {
+                continue;
+            }
+            if kind == ComponentKind::Gate && self.state.proxy_backend != ProxyBackend::Gate {
+                continue;
+            }
             let installed = self
                 .state
                 .component_meta
@@ -362,28 +368,70 @@ impl CalciteApp {
                             .flex_1()
                             .min_w_0()
                             .gap_0p5()
-                            .child(div().text_sm().font_medium().child("Velocity proxy memory"))
-                            .child(muted("JVM -Xmx limit for Velocity (applies on next start)", cx)),
+                            .child(div().text_sm().font_medium().child("Proxy & Bedrock backend"))
+                            .child(muted(
+                                "Gate + GeyserLite runs natively with zero JDK (~90–120 MB RAM). Keep Velocity only for Java proxy plugins.",
+                                cx,
+                            ).whitespace_normal()),
                     )
                     .child(
-                        h_flex().gap_1().children(heap_options.into_iter().map(|mb| {
-                            Button::new(format!("heap-{mb}"))
-                                .label(format!("{mb}M"))
-                                .xsmall()
-                                .outline()
-                                .selected(heap == mb)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.state.prefs.velocity_heap_mb = mb;
-                                    this.state.save_prefs();
-                                    if let Some(active) = this.state.registry.active_mut() {
-                                        active.velocity_heap_mb = mb;
-                                        let _ = this.state.registry.save();
-                                    }
-                                    cx.notify();
-                                }))
-                        })),
+                        h_flex().gap_1().children(
+                            [ProxyBackend::Gate, ProxyBackend::Velocity, ProxyBackend::Direct]
+                                .into_iter()
+                                .map(|b| {
+                                    Button::new(format!("backend-{}", b.id()))
+                                        .label(match b {
+                                            ProxyBackend::Gate => "Gate",
+                                            ProxyBackend::Velocity => "Velocity",
+                                            ProxyBackend::Direct => "Direct",
+                                        })
+                                        .xsmall()
+                                        .outline()
+                                        .selected(self.state.proxy_backend == b)
+                                        .disabled(self.state.phase.is_busy() || self.state.moving)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.on_set_proxy_backend(b, window, cx);
+                                        }))
+                                }),
+                        ),
                     ),
             )
+            .when(self.state.proxy_backend == ProxyBackend::Velocity, |card| {
+                card.child(Separator::horizontal().color(cx.theme().border)).child(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .gap_4()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_0p5()
+                                .child(div().text_sm().font_medium().child("Velocity proxy memory"))
+                                .child(muted("JVM -Xmx limit for Velocity (applies on next start)", cx)),
+                        )
+                        .child(
+                            h_flex().gap_1().children(heap_options.into_iter().map(|mb| {
+                                Button::new(format!("heap-{mb}"))
+                                    .label(format!("{mb}M"))
+                                    .xsmall()
+                                    .outline()
+                                    .selected(heap == mb)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.state.prefs.velocity_heap_mb = mb;
+                                        this.state.save_prefs();
+                                        if let Some(active) = this.state.registry.active_mut() {
+                                            active.velocity_heap_mb = mb;
+                                            let _ = this.state.registry.save();
+                                        }
+                                        cx.notify();
+                                    }))
+                            })),
+                        ),
+                )
+            })
     }
 
     fn render_settings_instances_card(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -524,6 +572,11 @@ impl CalciteApp {
             .child(Separator::horizontal().color(cx.theme().border))
             .child(detail_row("Active folder", root_path, cx))
             .child(detail_row(
+                "Shared Gate",
+                instances::shared_gate_dir().display().to_string(),
+                cx,
+            ))
+            .child(detail_row(
                 "Shared JDK 25",
                 instances::shared_jdk_dir().display().to_string(),
                 cx,
@@ -581,14 +634,14 @@ impl CalciteApp {
                             .segmented()
                             .small()
                             .selected_index(self.ui_density.index())
-                            .child(Tab::new().label("Compact").on_click(cx.listener(|this, _, _, cx| {
-                                this.set_ui_density(UiDensity::Compact, cx);
+                            .child(Tab::new().label("Compact").on_click(cx.listener(|this, _, window, cx| {
+                                this.set_ui_density(UiDensity::Compact, window, cx);
                             })))
-                            .child(Tab::new().label("Default").on_click(cx.listener(|this, _, _, cx| {
-                                this.set_ui_density(UiDensity::Standard, cx);
+                            .child(Tab::new().label("Default").on_click(cx.listener(|this, _, window, cx| {
+                                this.set_ui_density(UiDensity::Standard, window, cx);
                             })))
-                            .child(Tab::new().label("Large").on_click(cx.listener(|this, _, _, cx| {
-                                this.set_ui_density(UiDensity::Comfortable, cx);
+                            .child(Tab::new().label("Large").on_click(cx.listener(|this, _, window, cx| {
+                                this.set_ui_density(UiDensity::Comfortable, window, cx);
                             }))),
                     ),
             )

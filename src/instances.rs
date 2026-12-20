@@ -12,6 +12,48 @@ use crate::app_prefs::app_data_root;
 use crate::backend::{BenchLayout, CalciteArchVariant, Properties, VelocityConfig};
 use crate::playit_ipc::{json_escape, parse_json};
 
+/// Proxy & Bedrock backend mode for an instance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProxyBackend {
+    /// No proxy; Calcite listens directly (Java-only, 0 MB proxy overhead).
+    Direct,
+    /// Native Go proxy + managed native GeyserLite (no JDK, ~90–120 MB RAM).
+    Gate,
+    /// Legacy JVM Velocity + Geyser + Floodgate (for Java proxy plugins).
+    Velocity,
+}
+
+impl ProxyBackend {
+    pub fn id(self) -> &'static str {
+        match self {
+            ProxyBackend::Direct => "direct",
+            ProxyBackend::Gate => "gate",
+            ProxyBackend::Velocity => "velocity",
+        }
+    }
+
+    pub fn from_id(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "direct" | "false" | "none" => Some(ProxyBackend::Direct),
+            "gate" | "geyserlite" => Some(ProxyBackend::Gate),
+            "velocity" | "true" => Some(ProxyBackend::Velocity),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ProxyBackend::Direct => "Direct (Java only)",
+            ProxyBackend::Gate => "Gate + GeyserLite",
+            ProxyBackend::Velocity => "Velocity + Geyser",
+        }
+    }
+
+    pub fn is_proxied(self) -> bool {
+        !matches!(self, ProxyBackend::Direct)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InstanceEntry {
     pub id: String,
@@ -19,6 +61,7 @@ pub struct InstanceEntry {
     pub root: PathBuf,
     pub calcite_version: Option<String>,
     pub proxy_enabled: bool,
+    pub proxy_backend: ProxyBackend,
     pub velocity_port: u16,
     pub calcite_port: u16,
     pub geyser_udp_port: u16,
@@ -48,6 +91,14 @@ pub fn shared_root() -> PathBuf {
 
 pub fn shared_jdk_dir() -> PathBuf {
     shared_root().join("jdk25")
+}
+
+pub fn shared_gate_dir() -> PathBuf {
+    shared_root().join("gate")
+}
+
+pub fn shared_gate_exe() -> PathBuf {
+    shared_gate_dir().join("gate.exe")
 }
 
 pub fn shared_playit_dir() -> PathBuf {
@@ -147,11 +198,16 @@ impl InstanceRegistry {
             root: legacy.root().to_path_buf(),
             calcite_version,
             proxy_enabled,
+            proxy_backend: if proxy_enabled {
+                ProxyBackend::Velocity
+            } else {
+                ProxyBackend::Direct
+            },
             velocity_port,
             calcite_port,
             geyser_udp_port: 19132,
             rcon_port: 25575,
-            velocity_heap_mb: 1024,
+            velocity_heap_mb: 512,
         };
         let reg = Self {
             active_id: entry.id.clone(),
@@ -204,17 +260,19 @@ impl InstanceRegistry {
 
     /// Create a new isolated instance entry with pre-configured ports, world name,
     /// seed, gamemode, difficulty, and Calcite version track.
+    #[allow(clippy::too_many_arguments)]
     pub fn create_instance(
         &mut self,
         name: String,
         base_dir: Option<PathBuf>,
         calcite_version: Option<String>,
-        proxy_enabled: bool,
+        proxy_backend: ProxyBackend,
         seed: &str,
         gamemode: &str,
         difficulty: &str,
         velocity_heap_mb: u32,
     ) -> Result<InstanceEntry, String> {
+        let proxy_enabled = proxy_backend.is_proxied();
         let trimmed = name.trim();
         if trimmed.is_empty() {
             return Err("Instance name cannot be empty.".to_string());
@@ -231,6 +289,7 @@ impl InstanceRegistry {
             root: root.clone(),
             calcite_version: calcite_version.clone().filter(|s| !s.trim().is_empty()),
             proxy_enabled,
+            proxy_backend,
             velocity_port,
             calcite_port,
             geyser_udp_port,
@@ -240,12 +299,20 @@ impl InstanceRegistry {
 
         let layout = entry.layout();
         fs::create_dir_all(layout.calcite_dir()).map_err(|e| e.to_string())?;
-        fs::create_dir_all(layout.velocity_plugins_dir()).map_err(|e| e.to_string())?;
         fs::create_dir_all(layout.logs_dir()).map_err(|e| e.to_string())?;
         fs::create_dir_all(layout.downloads_dir()).map_err(|e| e.to_string())?;
+        match proxy_backend {
+            ProxyBackend::Gate => {
+                fs::create_dir_all(layout.gate_dir()).map_err(|e| e.to_string())?;
+            }
+            ProxyBackend::Velocity => {
+                fs::create_dir_all(layout.velocity_plugins_dir()).map_err(|e| e.to_string())?;
+            }
+            ProxyBackend::Direct => {}
+        }
 
-        // Pre-seed server.properties with non-overlapping port and user choices.
-        let mut props = crate::backend::default_server_properties();
+        // Pre-seed server.properties with tuned defaults and non-overlapping port.
+        let mut props = crate::backend::default_server_properties_for_mode(proxy_enabled);
         props.set(
             "server-port",
             if proxy_enabled {
@@ -268,11 +335,13 @@ impl InstanceRegistry {
             .save(&layout.server_properties())
             .map_err(|e| e.to_string())?;
 
-        // Pre-seed velocity.toml matching the allocated ports.
-        let toml = format!(
-            "config-version = \"2.9\"\nbind = \"0.0.0.0:{velocity_port}\"\nonline-mode = false\nplayer-info-forwarding-mode = \"modern\"\nforwarding-secret-file = \"forwarding.secret\"\n\n[servers]\nlobby = \"127.0.0.1:{calcite_port}\"\ntry = [\"lobby\"]\n\n[forced-hosts]\n"
-        );
-        fs::write(layout.velocity_toml(), toml).map_err(|e| e.to_string())?;
+        // Pre-seed velocity.toml matching the allocated ports only when Velocity mode.
+        if proxy_backend == ProxyBackend::Velocity {
+            let toml = format!(
+                "config-version = \"2.9\"\nbind = \"0.0.0.0:{velocity_port}\"\nonline-mode = false\nplayer-info-forwarding-mode = \"modern\"\nforwarding-secret-file = \"forwarding.secret\"\n\n[servers]\nlobby = \"127.0.0.1:{calcite_port}\"\ntry = [\"lobby\"]\n\n[forced-hosts]\n"
+            );
+            fs::write(layout.velocity_toml(), toml).map_err(|e| e.to_string())?;
+        }
 
         // Persist target Calcite version track before setup runs.
         if entry.calcite_version.is_some() {
@@ -291,8 +360,8 @@ impl InstanceRegistry {
             let _ = crate::backend::save_calcite_meta(&layout, &meta);
         }
 
-        // Persist proxy mode flag.
-        let _ = crate::backend::apply_proxy_stack_mode(&layout, proxy_enabled);
+        // Persist proxy backend mode (also writes gate/config.yml when Gate).
+        let _ = crate::backend::apply_proxy_backend_mode(&layout, proxy_backend);
 
         self.instances.push(entry.clone());
         self.active_id = id;
@@ -345,18 +414,27 @@ impl InstanceRegistry {
                 .map(str::to_string)
                 .filter(|s| !s.is_empty());
             let proxy_enabled = item.get_bool("proxy_enabled").unwrap_or(true);
+            let proxy_backend = item
+                .get_str("proxy_backend")
+                .and_then(ProxyBackend::from_id)
+                .unwrap_or(if proxy_enabled {
+                    ProxyBackend::Velocity
+                } else {
+                    ProxyBackend::Direct
+                });
             let velocity_port = item.get_u64("velocity_port").unwrap_or(25565) as u16;
             let calcite_port = item.get_u64("calcite_port").unwrap_or(25566) as u16;
             let geyser_udp_port = item.get_u64("geyser_udp_port").unwrap_or(19132) as u16;
             let rcon_port = item.get_u64("rcon_port").unwrap_or(25575) as u16;
-            let velocity_heap_mb = (item.get_u64("velocity_heap_mb").unwrap_or(1024) as u32)
+            let velocity_heap_mb = (item.get_u64("velocity_heap_mb").unwrap_or(512) as u32)
                 .clamp(256, 8192);
             instances.push(InstanceEntry {
                 id,
                 name,
                 root: path,
                 calcite_version,
-                proxy_enabled,
+                proxy_enabled: proxy_backend.is_proxied(),
+                proxy_backend,
                 velocity_port,
                 calcite_port,
                 geyser_udp_port,
@@ -385,12 +463,13 @@ impl InstanceRegistry {
                 .map(|v| format!("\"{}\"", json_escape(v)))
                 .unwrap_or_else(|| "null".to_string());
             out.push_str(&format!(
-                "    {{\n      \"id\": \"{}\",\n      \"name\": \"{}\",\n      \"root\": \"{}\",\n      \"calcite_version\": {},\n      \"proxy_enabled\": {},\n      \"velocity_port\": {},\n      \"calcite_port\": {},\n      \"geyser_udp_port\": {},\n      \"rcon_port\": {},\n      \"velocity_heap_mb\": {}\n    }}",
+                "    {{\n      \"id\": \"{}\",\n      \"name\": \"{}\",\n      \"root\": \"{}\",\n      \"calcite_version\": {},\n      \"proxy_enabled\": {},\n      \"proxy_backend\": \"{}\",\n      \"velocity_port\": {},\n      \"calcite_port\": {},\n      \"geyser_udp_port\": {},\n      \"rcon_port\": {},\n      \"velocity_heap_mb\": {}\n    }}",
                 json_escape(&inst.id),
                 json_escape(&inst.name),
                 json_escape(&inst.root.to_string_lossy()),
                 ver,
-                inst.proxy_enabled,
+                inst.proxy_backend.is_proxied(),
+                inst.proxy_backend.id(),
                 inst.velocity_port,
                 inst.calcite_port,
                 inst.geyser_udp_port,
@@ -440,6 +519,7 @@ mod tests {
                 root: PathBuf::from("a"),
                 calcite_version: None,
                 proxy_enabled: true,
+                proxy_backend: ProxyBackend::Velocity,
                 velocity_port: 25565,
                 calcite_port: 25566,
                 geyser_udp_port: 19132,
@@ -464,6 +544,7 @@ mod tests {
                 root: PathBuf::from(r"D:\Servers\smp"),
                 calcite_version: Some("26.4".into()),
                 proxy_enabled: true,
+                proxy_backend: ProxyBackend::Velocity,
                 velocity_port: 25565,
                 calcite_port: 25566,
                 geyser_udp_port: 19132,

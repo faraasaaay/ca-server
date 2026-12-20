@@ -114,6 +114,31 @@ impl BenchLayout {
         self.logs_dir().join("velocity.log")
     }
 
+    pub fn gate_dir(&self) -> PathBuf {
+        self.root.join("gate")
+    }
+
+    pub fn gate_config(&self) -> PathBuf {
+        self.gate_dir().join("config.yml")
+    }
+
+    pub fn gate_log(&self) -> PathBuf {
+        self.logs_dir().join("gate.log")
+    }
+
+    pub fn gate_exe(&self) -> PathBuf {
+        let local = self.gate_dir().join("gate.exe");
+        if local.is_file() {
+            local
+        } else {
+            crate::instances::shared_gate_exe()
+        }
+    }
+
+    pub fn has_gate(&self) -> bool {
+        self.gate_exe().is_file()
+    }
+
     pub fn calcite_properties(&self) -> PathBuf {
         self.calcite_dir().join("calcite.properties")
     }
@@ -307,62 +332,79 @@ impl BenchLayout {
             && self.find_java().is_some()
     }
 
+    /// True when the bench has everything needed for the selected backend.
+    pub fn is_ready_for_backend(&self, backend: crate::instances::ProxyBackend) -> bool {
+        match backend {
+            crate::instances::ProxyBackend::Direct => self.calcite_exe().is_file(),
+            crate::instances::ProxyBackend::Gate => self.calcite_exe().is_file() && self.has_gate(),
+            crate::instances::ProxyBackend::Velocity => self.is_ready(),
+        }
+    }
+
     /// True when the bench has everything needed for the selected mode.
     pub fn is_ready_for_mode(&self, proxy_enabled: bool) -> bool {
         if proxy_enabled {
-            self.is_ready()
+            self.is_ready_for_backend(load_proxy_backend(self))
         } else {
             self.calcite_exe().is_file()
         }
     }
 
+    /// Readiness broken down for the specified proxy backend.
+    pub fn readiness_for_backend(
+        &self,
+        backend: crate::instances::ProxyBackend,
+    ) -> Vec<BenchComponent> {
+        let mut items = vec![BenchComponent {
+            name: "Calcite",
+            hint: "Minecraft server executable",
+            present: self.calcite_exe().is_file(),
+        }];
+        match backend {
+            crate::instances::ProxyBackend::Gate => {
+                items.push(BenchComponent {
+                    name: "Gate + GeyserLite",
+                    hint: "Native Go proxy + managed Bedrock bridge",
+                    present: self.has_gate(),
+                });
+            }
+            crate::instances::ProxyBackend::Velocity => {
+                items.push(BenchComponent {
+                    name: "Velocity",
+                    hint: "Proxy on port 25565",
+                    present: self.velocity_jar().is_file(),
+                });
+                items.push(BenchComponent {
+                    name: "JDK 25",
+                    hint: "Runs Velocity",
+                    present: self.find_java().is_some(),
+                });
+                items.push(BenchComponent {
+                    name: "Geyser & Floodgate",
+                    hint: "Bedrock client support",
+                    present: self
+                        .velocity_plugins_dir()
+                        .join("Geyser-Velocity.jar")
+                        .is_file()
+                        && self
+                            .velocity_plugins_dir()
+                            .join("Floodgate-Velocity.jar")
+                            .is_file(),
+                });
+            }
+            crate::instances::ProxyBackend::Direct => {}
+        }
+        items.push(BenchComponent {
+            name: "Playit.gg",
+            hint: "Tunnel for players outside your network",
+            present: self.is_playit_ready(),
+        });
+        items
+    }
+
     /// Readiness broken down for the setup panel.
     pub fn readiness(&self) -> Vec<BenchComponent> {
-        let calcite_hint = load_calcite_meta(self)
-            .and_then(|meta| {
-                if meta.version.is_empty() && meta.tag.is_empty() {
-                    None
-                } else if meta.tag.is_empty() {
-                    Some(format!("Minecraft {} server", meta.version))
-                } else {
-                    Some(format!("Calcite {} ({})", meta.version, meta.tag))
-                }
-            })
-            .unwrap_or_else(|| "Minecraft server executable".to_string());
-        vec![
-            BenchComponent {
-                name: "Calcite",
-                hint: if self.calcite_exe().is_file() && !calcite_hint.is_empty() {
-                    // Preserve static &'static str signature on BenchComponent while
-                    // UI displays rich version metadata elsewhere.
-                    "Minecraft server executable"
-                } else {
-                    "Minecraft server executable"
-                },
-                present: self.calcite_exe().is_file(),
-            },
-            BenchComponent {
-                name: "Velocity",
-                hint: "Proxy on port 25565",
-                present: self.velocity_jar().is_file(),
-            },
-            BenchComponent {
-                name: "JDK 25",
-                hint: "Runs Velocity",
-                present: self.find_java().is_some(),
-            },
-            BenchComponent {
-                name: "Geyser & Floodgate",
-                hint: "Bedrock client support",
-                present: self.velocity_plugins_dir().join("Geyser-Velocity.jar").is_file()
-                    && self.velocity_plugins_dir().join("Floodgate-Velocity.jar").is_file(),
-            },
-            BenchComponent {
-                name: "Playit.gg",
-                hint: "Tunnel for players outside your network",
-                present: self.is_playit_ready(),
-            },
-        ]
+        self.readiness_for_backend(load_proxy_backend(self))
     }
 }
 
@@ -674,12 +716,36 @@ fn find_on_path(exe: &str) -> Option<PathBuf> {
     None
 }
 
-/// Extract a zip archive. Uses PowerShell `Expand-Archive` on Windows (always
-/// available) and `unzip` elsewhere.
+/// Locate Windows built-in `tar.exe` (System32 first, then PATH).
+#[cfg(windows)]
+fn find_windows_tar() -> Option<PathBuf> {
+    let sys32 = PathBuf::from(r"C:\Windows\System32\tar.exe");
+    if sys32.is_file() {
+        return Some(sys32);
+    }
+    find_on_path("tar.exe")
+}
+
+/// Extract a zip archive. Prefers Windows built-in `tar.exe` (~10 ms startup)
+/// with PowerShell `Expand-Archive` as fallback, and `unzip` elsewhere.
 pub fn extract_zip(archive: &Path, destination: &Path) -> Result<(), String> {
     fs::create_dir_all(destination).map_err(|e| e.to_string())?;
     #[cfg(windows)]
     {
+        if let Some(tar) = find_windows_tar() {
+            let mut command = Command::new(&tar);
+            command
+                .arg("-xf")
+                .arg(archive)
+                .arg("-C")
+                .arg(destination);
+            hide_console(&mut command);
+            if let Ok(status) = command.status() {
+                if status.success() {
+                    return Ok(());
+                }
+            }
+        }
         let script = format!(
             "$ErrorActionPreference='Stop'; Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
             ps_escape(&archive.to_string_lossy()),
@@ -1825,11 +1891,27 @@ pub fn setup_bench(
     layout: &BenchLayout,
     on_progress: &mut dyn FnMut(SetupProgress),
 ) -> Result<(), String> {
+    setup_bench_for_backend(layout, load_proxy_backend(layout), on_progress)
+}
+
+pub fn setup_bench_for_backend(
+    layout: &BenchLayout,
+    backend: crate::instances::ProxyBackend,
+    on_progress: &mut dyn FnMut(SetupProgress),
+) -> Result<(), String> {
     fs::create_dir_all(layout.root()).map_err(|e| e.to_string())?;
     fs::create_dir_all(layout.calcite_dir()).map_err(|e| e.to_string())?;
-    fs::create_dir_all(layout.velocity_plugins_dir()).map_err(|e| e.to_string())?;
     fs::create_dir_all(layout.logs_dir()).map_err(|e| e.to_string())?;
     fs::create_dir_all(layout.downloads_dir()).map_err(|e| e.to_string())?;
+    match backend {
+        crate::instances::ProxyBackend::Gate => {
+            fs::create_dir_all(layout.gate_dir()).map_err(|e| e.to_string())?;
+        }
+        crate::instances::ProxyBackend::Velocity => {
+            fs::create_dir_all(layout.velocity_plugins_dir()).map_err(|e| e.to_string())?;
+        }
+        crate::instances::ProxyBackend::Direct => {}
+    }
 
     // ---- Calcite ----
     if !layout.calcite_exe().is_file() {
@@ -1911,32 +1993,55 @@ pub fn setup_bench(
         log_progress(on_progress, "Calcite", "Already installed");
     }
 
-    // ---- Velocity ----
-    if !layout.velocity_jar().is_file() {
-        log_progress(on_progress, "Velocity", "Resolving latest build…");
-        let (url, version) = resolve_velocity_download()?;
-        log_progress(on_progress, "Velocity", format!("Downloading Velocity {version}…"));
-        let tmp = layout.downloads_dir().join("velocity.jar.tmp");
-        download_file(&url, &tmp)?;
-        fs::rename(&tmp, layout.velocity_jar()).map_err(|e| e.to_string())?;
-    } else {
-        log_progress(on_progress, "Velocity", "Already installed");
-    }
+    // ---- Proxy backend ----
+    match backend {
+        crate::instances::ProxyBackend::Gate => {
+            if !layout.has_gate() {
+                log_progress(on_progress, "Gate", "Resolving latest minekube/gate release…");
+                let release = crate::component_updates::fetch_component_latest(
+                    crate::component_updates::ComponentKind::Gate,
+                )?;
+                log_progress(
+                    on_progress,
+                    "Gate",
+                    format!("Downloading Gate {} (zero JDK)…", release.version),
+                );
+                let meta = crate::component_updates::install_component_update(layout, &release)?;
+                let mut all = crate::component_updates::load_component_meta(layout);
+                all.insert(crate::component_updates::ComponentKind::Gate, meta);
+                let _ = crate::component_updates::save_component_meta(layout, &all);
+            } else {
+                log_progress(on_progress, "Gate", "Already installed");
+            }
+        }
+        crate::instances::ProxyBackend::Velocity => {
+            if !layout.velocity_jar().is_file() {
+                log_progress(on_progress, "Velocity", "Resolving latest build…");
+                let (url, version) = resolve_velocity_download()?;
+                log_progress(on_progress, "Velocity", format!("Downloading Velocity {version}…"));
+                let tmp = layout.downloads_dir().join("velocity.jar.tmp");
+                download_file(&url, &tmp)?;
+                fs::rename(&tmp, layout.velocity_jar()).map_err(|e| e.to_string())?;
+            } else {
+                log_progress(on_progress, "Velocity", "Already installed");
+            }
 
-    // ---- Geyser & Floodgate ----
-    let geyser = layout.velocity_plugins_dir().join("Geyser-Velocity.jar");
-    if !geyser.is_file() {
-        log_progress(on_progress, "Geyser", "Downloading Geyser-Velocity.jar…");
-        download_file(GEYSER_URL, &geyser)?;
-    } else {
-        log_progress(on_progress, "Geyser", "Already installed");
-    }
-    let floodgate = layout.velocity_plugins_dir().join("Floodgate-Velocity.jar");
-    if !floodgate.is_file() {
-        log_progress(on_progress, "Floodgate", "Downloading Floodgate-Velocity.jar…");
-        download_file(FLOODGATE_URL, &floodgate)?;
-    } else {
-        log_progress(on_progress, "Floodgate", "Already installed");
+            let geyser = layout.velocity_plugins_dir().join("Geyser-Velocity.jar");
+            if !geyser.is_file() {
+                log_progress(on_progress, "Geyser", "Downloading Geyser-Velocity.jar…");
+                download_file(GEYSER_URL, &geyser)?;
+            } else {
+                log_progress(on_progress, "Geyser", "Already installed");
+            }
+            let floodgate = layout.velocity_plugins_dir().join("Floodgate-Velocity.jar");
+            if !floodgate.is_file() {
+                log_progress(on_progress, "Floodgate", "Downloading Floodgate-Velocity.jar…");
+                download_file(FLOODGATE_URL, &floodgate)?;
+            } else {
+                log_progress(on_progress, "Floodgate", "Already installed");
+            }
+        }
+        crate::instances::ProxyBackend::Direct => {}
     }
 
     // ---- Playit.gg daemon ----
@@ -1949,18 +2054,11 @@ pub fn setup_bench(
     }
 
     // ---- Shared secret ----
-    let secret = if layout.velocity_secret_file().is_file() {
-        fs::read_to_string(layout.velocity_secret_file())
-            .map(|s| s.trim().to_string())
-            .unwrap_or_default()
-    } else {
-        let secret = random_secret();
-        fs::write(layout.velocity_secret_file(), &secret).map_err(|e| e.to_string())?;
-        secret
-    };
+    let secret = ensure_forwarding_secret(layout)?;
 
-    // ---- velocity.toml ----
-    if !layout.velocity_toml().is_file() {
+    // ---- Proxy config ----
+    if backend == crate::instances::ProxyBackend::Velocity && !layout.velocity_toml().is_file() {
+        fs::create_dir_all(layout.velocity_dir()).map_err(|e| e.to_string())?;
         let toml = concat!(
             "config-version = \"2.9\"\n",
             "bind = \"0.0.0.0:25565\"\n",
@@ -1979,13 +2077,27 @@ pub fn setup_bench(
 
     // ---- server.properties ----
     if !layout.server_properties().is_file() {
-        let props = default_server_properties();
+        let props = default_server_properties_for_mode(backend.is_proxied());
         props.save(&layout.server_properties()).map_err(|e| e.to_string())?;
+    }
+
+    // ---- gate/config.yml ----
+    if backend == crate::instances::ProxyBackend::Gate && !layout.gate_config().is_file() {
+        let cal_port = Properties::load(&layout.server_properties())
+            .ok()
+            .and_then(|p| p.get("server-port").and_then(|v| v.trim().parse::<u16>().ok()))
+            .unwrap_or(25566);
+        let online_mode = Properties::load(&layout.server_properties())
+            .ok()
+            .and_then(|p| p.get("online-mode").map(|v| v.trim() == "true"))
+            .unwrap_or(false);
+        write_gate_config(layout, 25565, cal_port, online_mode, &secret)?;
     }
 
     // ---- calcite.properties ----
     if !layout.calcite_properties().is_file() {
-        let props = format!("velocity-forwarding=true\nvelocity-secret={secret}\n");
+        let forwarding = if backend.is_proxied() { "true" } else { "false" };
+        let props = format!("velocity-forwarding={forwarding}\nvelocity-secret={secret}\n");
         fs::write(layout.calcite_properties(), props).map_err(|e| e.to_string())?;
     }
 
@@ -2258,9 +2370,22 @@ fn random_secret() -> String {
     secret
 }
 
-/// A minimal `server.properties` matching the bench template for a
-/// ready-to-run Calcite server.
+/// Recommended Calcite `chunk-workers` count (`logical_cores - 1`, min 1)
+/// so chunk generation never starves the main server tick thread.
+pub fn recommended_chunk_workers() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get().saturating_sub(1).max(1))
+        .unwrap_or(1)
+}
+
+/// A minimal `server.properties` with tuned defaults for low lag.
 pub fn default_server_properties() -> Properties {
+    default_server_properties_for_mode(true)
+}
+
+/// A minimal `server.properties` tuned for either proxied (`-1` compression)
+/// or direct (`256` compression) mode.
+pub fn default_server_properties_for_mode(proxied: bool) -> Properties {
     let mut props = Properties::default();
     props.set("difficulty", "normal");
     props.set("gamemode", "survival");
@@ -2270,10 +2395,16 @@ pub fn default_server_properties() -> Properties {
     props.set("max-players", "20");
     props.set("motd", "Calcite server");
     props.set("online-mode", "false");
-    props.set("server-ip", "127.0.0.1");
-    props.set("server-port", "25566");
-    props.set("simulation-distance", "10");
-    props.set("view-distance", "10");
+    props.set("server-ip", if proxied { "127.0.0.1" } else { "0.0.0.0" });
+    props.set("server-port", if proxied { "25566" } else { "25565" });
+    props.set("simulation-distance", "6");
+    props.set("view-distance", "8");
+    props.set("entity-broadcast-range-percentage", "80");
+    props.set("region-file-compression", "lz4");
+    props.set(
+        "network-compression-threshold",
+        if proxied { "-1" } else { "256" },
+    );
     props.set("spawn-protection", "16");
     props.set("enforce-whitelist", "false");
     props.set("enforce-secure-profile", "true");
@@ -2313,28 +2444,47 @@ pub struct RunningBench {
 }
 
 impl RunningBench {
-    /// Start Calcite and, when proxy mode is enabled, Velocity.
+    /// Start Calcite and the configured proxy backend (`Gate`, `Velocity`, or `Direct`).
     pub fn start(layout: &BenchLayout) -> Result<Self, String> {
-        Self::start_with_mode(layout, load_proxy_stack_enabled(layout))
+        Self::start_with_backend(layout, load_proxy_backend(layout), 512)
     }
 
-    /// Start Calcite (and Velocity if `proxy_enabled` is true) with default 1 GB Velocity heap.
+    /// Start Calcite (and proxy if `proxy_enabled` is true) with default 512 MB Velocity heap.
     pub fn start_with_mode(layout: &BenchLayout, proxy_enabled: bool) -> Result<Self, String> {
-        Self::start_with_options(layout, proxy_enabled, 1024)
+        Self::start_with_options(layout, proxy_enabled, 512)
     }
 
-    /// Start Calcite (and Velocity if `proxy_enabled` is true) with a configurable Velocity heap.
+    /// Start Calcite (and proxy if `proxy_enabled` is true) with a configurable Velocity heap.
     pub fn start_with_options(
         layout: &BenchLayout,
         proxy_enabled: bool,
         velocity_heap_mb: u32,
     ) -> Result<Self, String> {
-        if !layout.is_ready_for_mode(proxy_enabled) {
+        let backend = if proxy_enabled {
+            let current = load_proxy_backend(layout);
+            if current == crate::instances::ProxyBackend::Direct {
+                crate::instances::ProxyBackend::Velocity
+            } else {
+                current
+            }
+        } else {
+            crate::instances::ProxyBackend::Direct
+        };
+        Self::start_with_backend(layout, backend, velocity_heap_mb)
+    }
+
+    /// Start Calcite plus the specified proxy backend (`Direct`, `Gate`, or `Velocity`).
+    pub fn start_with_backend(
+        layout: &BenchLayout,
+        backend: crate::instances::ProxyBackend,
+        velocity_heap_mb: u32,
+    ) -> Result<Self, String> {
+        if !layout.is_ready_for_backend(backend) {
             return Err(
                 "The bench is not set up yet. Finish setup before starting the server.".to_string(),
             );
         }
-        let java = if proxy_enabled {
+        let java = if backend == crate::instances::ProxyBackend::Velocity {
             Some(
                 layout
                     .find_java()
@@ -2347,7 +2497,7 @@ impl RunningBench {
         let calcite_port = Properties::load(&layout.server_properties())
             .ok()
             .and_then(|p| p.get("server-port").and_then(|v| v.trim().parse::<u16>().ok()))
-            .unwrap_or(if proxy_enabled { 25566 } else { 25565 });
+            .unwrap_or(if backend.is_proxied() { 25566 } else { 25565 });
 
         // Calcite: stdout and stderr are appended to the bench log; stdin is a
         // pipe so the console can send server commands.
@@ -2365,8 +2515,7 @@ impl RunningBench {
             .map_err(|e| format!("Couldn't start Calcite: {e}"))?;
         let calcite_stdin = calcite.stdin.take();
 
-        // Wait for Calcite to open its port before starting Velocity. If it
-        // never comes up, stop what we started and report the log to check.
+        // Wait for Calcite to open its port before starting the proxy.
         if !wait_for_port("127.0.0.1", calcite_port, Duration::from_secs(30)) {
             let _ = kill_tree(&mut calcite);
             return Err(format!(
@@ -2375,30 +2524,57 @@ impl RunningBench {
             ));
         }
 
-        let velocity = if let Some(java) = java {
-            let max_mb = velocity_heap_mb.clamp(256, 8192);
-            let min_mb = (max_mb / 2).clamp(256, max_mb);
-            let velocity_out = open_log(&layout.velocity_log())?;
-            let velocity_err = velocity_out.try_clone().map_err(|e| e.to_string())?;
-            let mut velocity_cmd = Command::new(&java);
-            velocity_cmd
-                .arg(format!("-Xms{min_mb}M"))
-                .arg(format!("-Xmx{max_mb}M"))
-                .arg("-XX:+UseG1GC")
-                .arg("-jar")
-                .arg("velocity.jar")
-                .current_dir(layout.velocity_dir())
-                .stdin(Stdio::null())
-                .stdout(Stdio::from(velocity_out))
-                .stderr(Stdio::from(velocity_err));
-            hide_console(&mut velocity_cmd);
-            let child = velocity_cmd.spawn().map_err(|e| {
-                let _ = kill_tree(&mut calcite);
-                format!("Couldn't start Velocity: {e}")
-            })?;
-            Some(child)
-        } else {
-            None
+        let velocity = match backend {
+            crate::instances::ProxyBackend::Direct => None,
+            crate::instances::ProxyBackend::Gate => {
+                if !layout.gate_config().is_file() {
+                    let secret = ensure_forwarding_secret(layout).unwrap_or_else(|_| random_secret());
+                    let _ = write_gate_config(layout, 25565, calcite_port, false, &secret);
+                }
+                fs::create_dir_all(layout.gate_dir()).map_err(|e| e.to_string())?;
+                let gate_out = open_log(&layout.gate_log())?;
+                let gate_err = gate_out.try_clone().map_err(|e| e.to_string())?;
+                let mut gate_cmd = Command::new(layout.gate_exe());
+                gate_cmd
+                    .arg("-c")
+                    .arg(layout.gate_config())
+                    .current_dir(layout.gate_dir())
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::from(gate_out))
+                    .stderr(Stdio::from(gate_err));
+                hide_console(&mut gate_cmd);
+                let child = gate_cmd.spawn().map_err(|e| {
+                    let _ = kill_tree(&mut calcite);
+                    format!("Couldn't start Gate: {e}")
+                })?;
+                Some(child)
+            }
+            crate::instances::ProxyBackend::Velocity => {
+                let java = java.expect("java checked above");
+                let max_mb = velocity_heap_mb.clamp(256, 8192);
+                let min_mb = (max_mb / 2).clamp(256, max_mb);
+                let velocity_out = open_log(&layout.velocity_log())?;
+                let velocity_err = velocity_out.try_clone().map_err(|e| e.to_string())?;
+                let mut velocity_cmd = Command::new(&java);
+                velocity_cmd
+                    .arg(format!("-Xms{min_mb}M"))
+                    .arg(format!("-Xmx{max_mb}M"))
+                    .arg("-XX:+UseG1GC")
+                    .arg("-XX:+AlwaysPreTouch")
+                    .arg("-XX:+DisableExplicitGC")
+                    .arg("-jar")
+                    .arg("velocity.jar")
+                    .current_dir(layout.velocity_dir())
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::from(velocity_out))
+                    .stderr(Stdio::from(velocity_err));
+                hide_console(&mut velocity_cmd);
+                let child = velocity_cmd.spawn().map_err(|e| {
+                    let _ = kill_tree(&mut calcite);
+                    format!("Couldn't start Velocity: {e}")
+                })?;
+                Some(child)
+            }
         };
 
         Ok(Self {
@@ -2807,6 +2983,18 @@ fn wait_for_port(host: &str, port: u16, timeout: Duration) -> bool {
 // Logs and players
 // ---------------------------------------------------------------------------
 
+/// Read only newly appended bytes starting at `offset` (up to `max_bytes`).
+pub fn read_from_offset(path: &Path, offset: u64, max_bytes: u64) -> io::Result<String> {
+    let mut file = fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    let start = offset.min(len);
+    let to_read = (len - start).min(max_bytes);
+    file.seek(SeekFrom::Start(start))?;
+    let mut buf = Vec::with_capacity(to_read as usize);
+    file.take(to_read).read_to_end(&mut buf)?;
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
 /// Read the tail of a text file without loading a large log into memory.
 pub fn read_tail(path: &Path, max_bytes: u64) -> io::Result<String> {
     let mut file = fs::File::open(path)?;
@@ -2893,8 +3081,8 @@ pub struct OnlinePlayer {
     pub name: String,
 }
 
-pub fn parse_online_players(log: &str) -> Vec<OnlinePlayer> {
-    let mut online: BTreeMap<String, bool> = BTreeMap::new();
+/// Incrementally update an online-player map from new log lines.
+pub fn update_online_players(online: &mut BTreeMap<String, bool>, log: &str) {
     for line in log.lines() {
         if let Some(name) = player_joined(line) {
             online.insert(name, true);
@@ -2902,6 +3090,11 @@ pub fn parse_online_players(log: &str) -> Vec<OnlinePlayer> {
             online.insert(name, false);
         }
     }
+}
+
+pub fn parse_online_players(log: &str) -> Vec<OnlinePlayer> {
+    let mut online: BTreeMap<String, bool> = BTreeMap::new();
+    update_online_players(&mut online, log);
     online
         .into_iter()
         .filter_map(|(name, is_online)| is_online.then_some(OnlinePlayer { name }))
@@ -3132,7 +3325,11 @@ fn zip_dir(source: &Path, archive: &Path) -> Result<(), String> {
     let name = source
         .file_name()
         .ok_or_else(|| "Invalid folder name".to_string())?;
-    if let Some(tar) = find_on_path("tar.exe") {
+    #[cfg(windows)]
+    let tar = find_windows_tar();
+    #[cfg(not(windows))]
+    let tar = find_on_path("tar");
+    if let Some(tar) = tar {
         let mut command = Command::new(&tar);
         command
             .arg("-a")
@@ -3318,18 +3515,9 @@ pub struct WorldDetails {
     pub session_locked: bool,
 }
 
-fn count_files_with_extension(dir: &Path, extension: &str) -> usize {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return 0;
-    };
-    entries
-        .flatten()
-        .filter(|entry| entry.path().extension().and_then(|e| e.to_str()) == Some(extension))
-        .count()
-}
-
-/// Inspect the world folder without parsing NBT.
-pub fn inspect_world(layout: &BenchLayout) -> WorldDetails {
+/// Inspect the world folder in a single directory traversal, returning
+/// `(details, total_bytes, newest_mtime)`.
+pub fn inspect_world_with_stats(layout: &BenchLayout) -> (WorldDetails, u64, Option<std::time::SystemTime>) {
     let props = Properties::load(&layout.server_properties()).ok();
     let (level_name, world) = resolve_world_dir(layout);
     let seed = props
@@ -3339,62 +3527,109 @@ pub fn inspect_world(layout: &BenchLayout) -> WorldDetails {
         .map(str::to_string);
 
     if !world.is_dir() {
-        return WorldDetails {
-            exists: false,
-            level_name,
-            seed,
-            ..WorldDetails::default()
-        };
+        return (
+            WorldDetails {
+                exists: false,
+                level_name,
+                seed,
+                ..WorldDetails::default()
+            },
+            0,
+            None,
+        );
     }
 
-    let region = world.join("region");
-    let dimensions_dir = world.join("dimensions");
-    let mut dimensions = Vec::new();
-    if let Ok(entries) = fs::read_dir(&dimensions_dir) {
+    let mut total_bytes = 0u64;
+    let mut newest: Option<std::time::SystemTime> = None;
+    let mut region_bytes = 0u64;
+    let mut region_file_count = 0usize;
+    let mut data_bytes = 0u64;
+    let mut playerdata_count = 0usize;
+    let mut dim_bytes: BTreeMap<String, u64> = BTreeMap::new();
+    let mut session_locked = false;
+
+    let mut stack = vec![world.clone()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.is_dir() {
-                if let Ok(namespace) = fs::read_dir(&path) {
-                    for ns_entry in namespace.flatten() {
-                        if ns_entry.path().is_dir() {
-                            let name = format!(
-                                "{}:{}",
-                                entry.file_name().to_string_lossy(),
-                                ns_entry.file_name().to_string_lossy()
-                            );
-                            dimensions.push(DimensionInfo {
-                                name,
-                                bytes: dir_size(&ns_entry.path()),
-                            });
-                        }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            let len = meta.len();
+            total_bytes += len;
+            if let Ok(time) = meta.modified() {
+                if newest.is_none_or(|n| time > n) {
+                    newest = Some(time);
+                }
+            }
+            let Ok(rel) = path.strip_prefix(&world) else {
+                continue;
+            };
+            let mut comps = rel.components();
+            let first = comps
+                .next()
+                .and_then(|c| c.as_os_str().to_str())
+                .unwrap_or_default();
+            match first {
+                "session.lock" => session_locked = true,
+                "region" => {
+                    region_bytes += len;
+                    if path.extension().and_then(|e| e.to_str()) == Some("mca") {
+                        region_file_count += 1;
                     }
                 }
+                "data" => data_bytes += len,
+                "playerdata" => {
+                    if path.extension().and_then(|e| e.to_str()) == Some("dat") {
+                        playerdata_count += 1;
+                    }
+                }
+                "DIM-1" => *dim_bytes.entry("nether".to_string()).or_default() += len,
+                "DIM1" => *dim_bytes.entry("end".to_string()).or_default() += len,
+                "dimensions" => {
+                    if let (Some(ns), Some(dim)) = (
+                        comps.next().and_then(|c| c.as_os_str().to_str()),
+                        comps.next().and_then(|c| c.as_os_str().to_str()),
+                    ) {
+                        *dim_bytes.entry(format!("{ns}:{dim}")).or_default() += len;
+                    }
+                }
+                _ => {}
             }
         }
     }
-    for (name, rel) in [("nether", "DIM-1"), ("end", "DIM1")] {
-        let path = world.join(rel);
-        if path.is_dir() {
-            dimensions.push(DimensionInfo {
-                name: name.to_string(),
-                bytes: dir_size(&path),
-            });
-        }
-    }
 
-    WorldDetails {
+    let dimensions = dim_bytes
+        .into_iter()
+        .map(|(name, bytes)| DimensionInfo { name, bytes })
+        .collect();
+
+    let details = WorldDetails {
         exists: true,
         level_name,
         seed,
-        total_bytes: dir_size(&world),
-        last_modified: dir_modified(&world),
-        region_bytes: dir_size(&region),
-        region_file_count: count_files_with_extension(&region, "mca"),
-        data_bytes: dir_size(&world.join("data")),
+        total_bytes,
+        last_modified: newest,
+        region_bytes,
+        region_file_count,
+        data_bytes,
         dimensions,
-        playerdata_count: count_files_with_extension(&world.join("playerdata"), "dat"),
-        session_locked: world.join("session.lock").is_file(),
-    }
+        playerdata_count,
+        session_locked,
+    };
+    (details, total_bytes, newest)
+}
+
+/// Inspect the world folder without parsing NBT.
+pub fn inspect_world(layout: &BenchLayout) -> WorldDetails {
+    inspect_world_with_stats(layout).0
 }
 
 /// One backup archive with its size and timestamp.
@@ -3580,28 +3815,91 @@ pub fn lobby_port_mismatch(lobby: &str, server_port: &str) -> bool {
 // Proxy/Bedrock stack toggle, Playit.gg info & secret helpers, drive migration
 // ---------------------------------------------------------------------------
 
-/// Read whether the Velocity + Geyser + Playit.gg stack is enabled. Defaults to `true`.
-pub fn load_proxy_stack_enabled(layout: &BenchLayout) -> bool {
-    Properties::load(&layout.bench_config_file())
-        .ok()
-        .and_then(|props| props.get("proxy-stack-enabled").map(|v| v != "false"))
-        .unwrap_or(true)
+/// Read or generate the shared Velocity modern forwarding secret.
+pub fn ensure_forwarding_secret(layout: &BenchLayout) -> Result<String, String> {
+    if let Ok(text) = fs::read_to_string(layout.velocity_secret_file()) {
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_string());
+        }
+    }
+    if let Ok(cprops) = Properties::load(&layout.calcite_properties()) {
+        if let Some(secret) = cprops.get("velocity-secret") {
+            let trimmed = secret.trim();
+            if !trimmed.is_empty() {
+                return Ok(trimmed.to_string());
+            }
+        }
+    }
+    let secret = random_secret();
+    if let Some(parent) = layout.velocity_secret_file().parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(layout.velocity_secret_file(), &secret);
+    Ok(secret)
 }
 
-/// Enable or disable the Velocity/Geyser/Playit.gg stack cleanly, updating
-/// `calcite.properties` (`velocity-forwarding`) and `server.properties`
-/// (`server-ip` / `server-port`) so Java players can connect directly when
-/// the Bedrock/proxy stack is turned off.
-pub fn apply_proxy_stack_mode(layout: &BenchLayout, enabled: bool) -> Result<(), String> {
+/// Write `gate/config.yml` matching instance ports, online mode, and forwarding secret.
+pub fn write_gate_config(
+    layout: &BenchLayout,
+    bind_port: u16,
+    calcite_port: u16,
+    online_mode: bool,
+    secret: &str,
+) -> Result<(), String> {
+    fs::create_dir_all(layout.gate_dir()).map_err(|e| e.to_string())?;
+    let yaml = format!(
+        "config:\n  bind: 0.0.0.0:{bind_port}\n  onlineMode: {online_mode}\n  servers:\n    lobby: 127.0.0.1:{calcite_port}\n  try:\n    - lobby\n  forwarding:\n    mode: velocity\n    velocitySecret: \"{secret}\"\n  bedrock:\n    enabled: true\n    managed: true\n"
+    );
+    fs::write(layout.gate_config(), yaml)
+        .map_err(|e| format!("Couldn't write gate/config.yml: {e}"))
+}
+
+/// Read the active proxy backend (`Direct`, `Gate`, or `Velocity`).
+/// Migrates legacy `proxy-stack-enabled=true` to `Velocity` and `false` to `Direct`.
+pub fn load_proxy_backend(layout: &BenchLayout) -> crate::instances::ProxyBackend {
+    let props = Properties::load(&layout.bench_config_file()).ok();
+    if let Some(val) = props.as_ref().and_then(|p| p.get("proxy-backend")) {
+        if let Some(backend) = crate::instances::ProxyBackend::from_id(val) {
+            return backend;
+        }
+    }
+    let enabled = props
+        .as_ref()
+        .and_then(|p| p.get("proxy-stack-enabled").map(|v| v != "false"))
+        .unwrap_or(true);
+    if enabled {
+        crate::instances::ProxyBackend::Velocity
+    } else {
+        crate::instances::ProxyBackend::Direct
+    }
+}
+
+/// Read whether any proxy backend (`Gate` or `Velocity`) is enabled. Defaults to `true`.
+pub fn load_proxy_stack_enabled(layout: &BenchLayout) -> bool {
+    load_proxy_backend(layout).is_proxied()
+}
+
+/// Switch an instance's proxy backend cleanly (`Direct`, `Gate`, or `Velocity`),
+/// keeping the existing `velocity/` folder untouched on disk for easy rollback.
+pub fn apply_proxy_backend_mode(
+    layout: &BenchLayout,
+    backend: crate::instances::ProxyBackend,
+) -> Result<(), String> {
+    let enabled = backend.is_proxied();
     let mut cfg = Properties::load(&layout.bench_config_file()).unwrap_or_default();
     cfg.set("proxy-stack-enabled", if enabled { "true" } else { "false" });
+    cfg.set("proxy-backend", backend.id());
     cfg.save(&layout.bench_config_file())
         .map_err(|e| format!("Couldn't save bench-config.ini: {e}"))?;
 
+    let secret = ensure_forwarding_secret(layout).unwrap_or_default();
     if layout.calcite_properties().is_file() || layout.calcite_dir().is_dir() {
-        let mut cprops =
-            Properties::load(&layout.calcite_properties()).unwrap_or_default();
+        let mut cprops = Properties::load(&layout.calcite_properties()).unwrap_or_default();
         cprops.set("velocity-forwarding", if enabled { "true" } else { "false" });
+        if enabled && !secret.is_empty() {
+            cprops.set("velocity-secret", &secret);
+        }
         cprops
             .save(&layout.calcite_properties())
             .map_err(|e| format!("Couldn't update calcite.properties: {e}"))?;
@@ -3621,16 +3919,50 @@ pub fn apply_proxy_stack_mode(layout: &BenchLayout, enabled: bool) -> Result<(),
                 .filter(|p| !p.is_empty())
                 .unwrap_or_else(|| "25566".to_string());
             sprops.set("server-ip", "127.0.0.1");
-            sprops.set("server-port", lobby_port);
+            sprops.set("server-port", &lobby_port);
+            sprops.set("network-compression-threshold", "-1");
+            if backend == crate::instances::ProxyBackend::Gate {
+                let cal_port = lobby_port.parse::<u16>().unwrap_or(25566);
+                let bind_port = fs::read_to_string(layout.velocity_toml())
+                    .ok()
+                    .and_then(|text| {
+                        VelocityConfig::parse(&text)
+                            .bind()
+                            .and_then(|b| b.rsplit_once(':').map(|(_, p)| p.trim().to_string()))
+                    })
+                    .and_then(|p| p.parse::<u16>().ok())
+                    .unwrap_or(25565);
+                let online_mode = sprops.get("online-mode").is_some_and(|v| v.trim() == "true");
+                let _ = write_gate_config(layout, bind_port, cal_port, online_mode, &secret);
+            }
         } else {
             sprops.set("server-ip", "0.0.0.0");
             sprops.set("server-port", "25565");
+            sprops.set("network-compression-threshold", "256");
         }
         sprops
             .save(&layout.server_properties())
             .map_err(|e| format!("Couldn't update server.properties: {e}"))?;
     }
     Ok(())
+}
+
+/// Enable or disable the Velocity/Geyser/Playit.gg stack cleanly, updating
+/// `calcite.properties` (`velocity-forwarding`) and `server.properties`
+/// (`server-ip` / `server-port`) so Java players can connect directly when
+/// the Bedrock/proxy stack is turned off.
+pub fn apply_proxy_stack_mode(layout: &BenchLayout, enabled: bool) -> Result<(), String> {
+    let backend = if enabled {
+        let current = load_proxy_backend(layout);
+        if current == crate::instances::ProxyBackend::Direct {
+            crate::instances::ProxyBackend::Velocity
+        } else {
+            current
+        }
+    } else {
+        crate::instances::ProxyBackend::Direct
+    };
+    apply_proxy_backend_mode(layout, backend)
 }
 
 /// Save a pasted Playit.gg agent secret key into `<bench>/playit/secret.key`

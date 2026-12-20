@@ -14,6 +14,7 @@ mod primitives;
 mod settings;
 mod world;
 
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -42,7 +43,7 @@ use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
-    StyledExt as _, WindowExt as _, h_flex, v_flex,
+    StyledExt as _, VirtualListScrollHandle, WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -181,6 +182,70 @@ impl UiDensity {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LogTone {
+    Normal,
+    Warn,
+    Error,
+    Success,
+}
+
+pub(super) struct CachedConsoleView {
+    pub(super) source: Arc<str>,
+    pub(super) filter: ConsoleFilter,
+    pub(super) query: String,
+    pub(super) wrap: bool,
+    pub(super) wrap_cols: usize,
+    pub(super) rem_bits: u32,
+    pub(super) rows: Vec<(SharedString, usize, LogTone)>,
+    pub(super) sizes: Rc<Vec<Size<Pixels>>>,
+    pub(super) max_len_ix: usize,
+}
+
+impl Default for CachedConsoleView {
+    fn default() -> Self {
+        Self {
+            source: Arc::from(""),
+            filter: ConsoleFilter::All,
+            query: String::new(),
+            wrap: false,
+            wrap_cols: 0,
+            rem_bits: 0,
+            rows: Vec::new(),
+            sizes: Rc::new(Vec::new()),
+            max_len_ix: 0,
+        }
+    }
+}
+
+pub(super) struct CachedLogView {
+    pub(super) selected: Option<std::path::PathBuf>,
+    pub(super) source: Arc<str>,
+    pub(super) query: String,
+    pub(super) wrap: bool,
+    pub(super) wrap_cols: usize,
+    pub(super) rem_bits: u32,
+    pub(super) rows: Vec<SharedString>,
+    pub(super) sizes: Rc<Vec<Size<Pixels>>>,
+    pub(super) max_len_ix: usize,
+}
+
+impl Default for CachedLogView {
+    fn default() -> Self {
+        Self {
+            selected: None,
+            source: Arc::from(""),
+            query: String::new(),
+            wrap: false,
+            wrap_cols: 0,
+            rem_bits: 0,
+            rows: Vec::new(),
+            sizes: Rc::new(Vec::new()),
+            max_len_ix: 0,
+        }
+    }
+}
+
 pub struct CalciteApp {
     state: BenchState,
     app_icon: Arc<Image>,
@@ -188,6 +253,7 @@ pub struct CalciteApp {
     sidebar_collapsed: bool,
     dark_mode: bool,
     ui_density: UiDensity,
+    window_active: bool,
     players_tab: PlayersTab,
     // Inputs.
     command_input: Entity<InputState>,
@@ -197,25 +263,33 @@ pub struct CalciteApp {
     calcite_version_input: Entity<InputState>,
     playit_show_secret_editor: bool,
     playit_show_log: bool,
+    playit_show_net_tips: bool,
     player_name_input: Entity<InputState>,
     player_search_input: Entity<InputState>,
     console_search_input: Entity<InputState>,
     config_search_input: Entity<InputState>,
     log_search_input: Entity<InputState>,
-    // Console & Logs options.
-    console_scroll: ScrollHandle,
+    // Console & Logs options + caches.
+    console_scroll: VirtualListScrollHandle,
+    console_cache: CachedConsoleView,
     console_auto_scroll: bool,
     console_wrap: bool,
     console_filter: ConsoleFilter,
     command_history: Vec<String>,
+    log_scroll: VirtualListScrollHandle,
+    logs_cache: CachedLogView,
     log_wrap: bool,
     // Config form.
     config_section: ConfigSectionFilter,
     config_controls: Vec<ConfigControl>,
+    config_saved_snapshot: Vec<String>,
+    config_dirty_count: usize,
+    config_subscriptions: Vec<Subscription>,
     update_variant: CalciteArchVariant,
     update_restart_after: bool,
     saved_note: Option<String>,
     dismissed_error: Option<String>,
+    last_sidebar_badges: (usize, usize, usize),
     _subscriptions: Vec<Subscription>,
     _poll_task: Task<()>,
 }
@@ -304,9 +378,19 @@ impl CalciteApp {
         let config_search_input = make_input(window, cx, "Search properties…", String::new());
         let log_search_input = make_input(window, cx, "Search log lines…", String::new());
 
+        window.set_rem_size(ui_density.font_size());
         let config_controls = build_config_controls(&state, window, cx);
+        let config_saved_snapshot = config_values(&config_controls, cx);
+        let config_subscriptions = subscribe_config_inputs(&config_controls, cx);
 
         let mut subscriptions = Vec::new();
+        subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
+            this.window_active = window.is_window_active();
+            this.sync_metrics_poll_interval();
+            if this.window_active {
+                cx.notify();
+            }
+        }));
         subscriptions.push(cx.subscribe_in(
             &command_input,
             window,
@@ -345,6 +429,7 @@ impl CalciteApp {
             sidebar_collapsed: false,
             dark_mode,
             ui_density,
+            window_active: window.is_window_active(),
             players_tab: PlayersTab::Online,
             command_input,
             import_input,
@@ -353,31 +438,41 @@ impl CalciteApp {
             calcite_version_input,
             playit_show_secret_editor: false,
             playit_show_log: false,
+            playit_show_net_tips: false,
             player_name_input,
             player_search_input,
             console_search_input,
             config_search_input,
             log_search_input,
-            console_scroll: ScrollHandle::new(),
+            console_scroll: VirtualListScrollHandle::new(),
+            console_cache: CachedConsoleView::default(),
             console_auto_scroll,
             console_wrap,
             console_filter: ConsoleFilter::All,
             command_history: Vec::new(),
+            log_scroll: VirtualListScrollHandle::new(),
+            logs_cache: CachedLogView::default(),
             log_wrap: console_wrap,
             config_section: ConfigSectionFilter::All,
             config_controls,
+            config_saved_snapshot,
+            config_dirty_count: 0,
+            config_subscriptions,
             update_variant,
             update_restart_after: true,
             saved_note: None,
             dismissed_error: None,
+            last_sidebar_badges: (0, 0, 0),
             _subscriptions: subscriptions,
             _poll_task: Task::ready(()),
         };
+        app.sync_metrics_poll_interval();
         app._poll_task = cx.spawn(async move |this, cx| loop {
             cx.background_executor()
                 .timer(Duration::from_millis(750))
                 .await;
             let alive = this.update(cx, |this, cx| {
+                this.sync_metrics_poll_interval();
                 let mut changed = this.state.poll_messages();
                 if this.state.app_update_ready_to_exit {
                     cx.quit();
@@ -386,12 +481,16 @@ impl CalciteApp {
                 if this.state.error.is_none() {
                     this.dismissed_error = None;
                 }
-                let before = this.state.console_len();
-                this.state.poll_logs();
-                if this.state.console_len() != before {
-                    changed = true;
+                let prev_lag = this.state.diagnostics.lag_count;
+                let logs_changed = this.state.poll_logs();
+                if logs_changed {
                     if this.page == Page::Console && this.console_auto_scroll {
                         this.console_scroll.scroll_to_bottom();
+                    }
+                    if matches!(this.page, Page::Console | Page::Overview | Page::Players)
+                        && this.window_active
+                    {
+                        changed = true;
                     }
                 }
                 if this.state.poll_process() {
@@ -400,10 +499,24 @@ impl CalciteApp {
                 if this.state.poll_action() {
                     changed = true;
                 }
-                if this.state.poll_metrics() {
+                let metrics_changed = this.state.poll_metrics();
+                if metrics_changed
+                    && ((this.page == Page::Overview && this.window_active)
+                        || (this.state.diagnostics.lag_count > prev_lag))
+                {
                     changed = true;
                 }
                 if this.state.poll_playit() {
+                    changed = true;
+                }
+                let badges = (
+                    this.state.players_online.len(),
+                    this.state.diagnostics.lag_count
+                        + this.state.diagnostics.unloaded_tick_warnings,
+                    this.state.total_update_count(),
+                );
+                if badges != this.last_sidebar_badges {
+                    this.last_sidebar_badges = badges;
                     changed = true;
                 }
                 if changed {
@@ -457,14 +570,17 @@ impl CalciteApp {
         cx.notify();
     }
 
-    fn on_toggle_proxy_stack(&mut self, enabled: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.state.set_proxy_stack_enabled(enabled);
-        let msg = if enabled {
-            "Switching to Velocity + Geyser (Bedrock) mode…"
-        } else {
-            "Switching to Direct Mode (Java only)…"
-        };
-        window.push_notification(Notification::info(msg), cx);
+    fn on_set_proxy_backend(
+        &mut self,
+        backend: calcite_server::instances::ProxyBackend,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.set_proxy_backend(backend);
+        window.push_notification(
+            Notification::info(format!("Switching to {} mode…", backend.label())),
+            cx,
+        );
         cx.notify();
     }
 
@@ -509,11 +625,25 @@ impl CalciteApp {
         cx.notify();
     }
 
-    fn set_ui_density(&mut self, density: UiDensity, cx: &mut Context<Self>) {
+    fn set_ui_density(&mut self, density: UiDensity, window: &mut Window, cx: &mut Context<Self>) {
         self.ui_density = density;
         self.state.prefs.ui_density = density.index() as u8;
         self.state.save_prefs();
+        window.set_rem_size(density.font_size());
         cx.notify();
+    }
+
+    fn sync_metrics_poll_interval(&self) {
+        let ms = if !self.window_active {
+            10_000
+        } else if !self.state.phase.is_running() {
+            5_000
+        } else if self.page == Page::Overview {
+            1_000
+        } else {
+            2_500
+        };
+        self.state.set_metrics_poll_interval_ms(ms);
     }
 
     pub(super) fn on_clear_console(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -599,6 +729,8 @@ impl CalciteApp {
         let updates = config_updates(&self.config_controls, cx);
         match self.state.save_server_properties(&updates) {
             Ok(()) => {
+                self.config_saved_snapshot = updates.into_iter().map(|(_, v)| v).collect();
+                self.config_dirty_count = 0;
                 let msg = "Saved changes. Restart the server to apply.";
                 self.saved_note = Some(msg.to_string());
                 window.push_notification(Notification::success(msg), cx);
@@ -612,30 +744,41 @@ impl CalciteApp {
     }
 
     fn on_reset_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.config_controls = build_config_controls(&self.state, window, cx);
+        self.reload_config_controls(window, cx);
         self.saved_note = Some("Reset to saved values.".to_string());
         window.push_notification(Notification::info("Config reset to saved values"), cx);
         cx.notify();
     }
 
-    fn dirty_config_count(&self, cx: &App) -> usize {
-        let current = config_updates(&self.config_controls, cx);
-        current
+    pub(super) fn reload_config_controls(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.config_controls = build_config_controls(&self.state, window, cx);
+        self.config_saved_snapshot = config_values(&self.config_controls, cx);
+        self.config_dirty_count = 0;
+        self.config_subscriptions = subscribe_config_inputs(&self.config_controls, cx);
+    }
+
+    pub(super) fn recompute_config_dirty(&mut self, cx: &App) {
+        self.config_dirty_count = CONFIG_FIELDS
             .iter()
-            .filter(|(key, value)| {
-                let saved = prop_or_velocity(&self.state, key);
-                let saved = if saved.is_empty() {
-                    CONFIG_FIELDS
-                        .iter()
-                        .find(|field| field.key == key)
-                        .map(|field| field.default.to_string())
-                        .unwrap_or_default()
-                } else {
-                    saved
+            .zip(self.config_controls.iter())
+            .enumerate()
+            .filter(|(ix, (field, control))| {
+                let current = match control {
+                    ConfigControl::Text(input) => input.read(cx).value().to_string(),
+                    ConfigControl::Bool(v) => v.to_string(),
+                    ConfigControl::Choice(opt_ix) => field
+                        .options
+                        .get(*opt_ix)
+                        .copied()
+                        .unwrap_or(field.default)
+                        .to_string(),
                 };
-                saved != *value
+                self.config_saved_snapshot
+                    .get(*ix)
+                    .map(|saved| saved != &current)
+                    .unwrap_or(false)
             })
-            .count()
+            .count();
     }
 
     fn render_page(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -654,9 +797,8 @@ impl CalciteApp {
 
 impl Render for CalciteApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        window.set_rem_size(self.ui_density.font_size());
         if self.state.take_config_reloaded() {
-            self.config_controls = build_config_controls(&self.state, window, cx);
+            self.reload_config_controls(window, cx);
             let target_ver = self
                 .state
                 .target_calcite_version()
@@ -815,6 +957,41 @@ fn build_config_controls(
             }
         })
         .collect()
+}
+
+fn config_values(controls: &[ConfigControl], cx: &App) -> Vec<String> {
+    CONFIG_FIELDS
+        .iter()
+        .zip(controls.iter())
+        .map(|(field, control)| match control {
+            ConfigControl::Text(input) => input.read(cx).value().to_string(),
+            ConfigControl::Bool(value) => value.to_string(),
+            ConfigControl::Choice(ix) => field
+                .options
+                .get(*ix)
+                .copied()
+                .unwrap_or(field.default)
+                .to_string(),
+        })
+        .collect()
+}
+
+fn subscribe_config_inputs(
+    controls: &[ConfigControl],
+    cx: &mut Context<CalciteApp>,
+) -> Vec<Subscription> {
+    let mut subs = Vec::new();
+    for control in controls {
+        if let ConfigControl::Text(input) = control {
+            subs.push(cx.subscribe(input, |this, _, event, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.recompute_config_dirty(cx);
+                    cx.notify();
+                }
+            }));
+        }
+    }
+    subs
 }
 
 fn config_updates(controls: &[ConfigControl], cx: &App) -> Vec<(String, String)> {

@@ -14,6 +14,7 @@ use crate::sha256::sha256_file_hex;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ComponentKind {
+    Gate,
     Velocity,
     Geyser,
     Floodgate,
@@ -21,7 +22,8 @@ pub enum ComponentKind {
 }
 
 impl ComponentKind {
-    pub const ALL: [ComponentKind; 4] = [
+    pub const ALL: [ComponentKind; 5] = [
+        ComponentKind::Gate,
         ComponentKind::Velocity,
         ComponentKind::Geyser,
         ComponentKind::Floodgate,
@@ -30,6 +32,7 @@ impl ComponentKind {
 
     pub fn id(self) -> &'static str {
         match self {
+            ComponentKind::Gate => "gate",
             ComponentKind::Velocity => "velocity",
             ComponentKind::Geyser => "geyser",
             ComponentKind::Floodgate => "floodgate",
@@ -39,6 +42,7 @@ impl ComponentKind {
 
     pub fn from_id(id: &str) -> Option<Self> {
         match id {
+            "gate" => Some(ComponentKind::Gate),
             "velocity" => Some(ComponentKind::Velocity),
             "geyser" => Some(ComponentKind::Geyser),
             "floodgate" => Some(ComponentKind::Floodgate),
@@ -49,11 +53,19 @@ impl ComponentKind {
 
     pub fn label(self) -> &'static str {
         match self {
-            ComponentKind::Velocity => "Velocity proxy",
+            ComponentKind::Gate => "Gate proxy (+ GeyserLite)",
+            ComponentKind::Velocity => "Velocity proxy (JVM)",
             ComponentKind::Geyser => "Geyser-Velocity",
             ComponentKind::Floodgate => "Floodgate-Velocity",
             ComponentKind::Playit => "Playit.gg agent",
         }
+    }
+
+    pub fn is_velocity_only(self) -> bool {
+        matches!(
+            self,
+            ComponentKind::Velocity | ComponentKind::Geyser | ComponentKind::Floodgate
+        )
     }
 }
 
@@ -194,11 +206,47 @@ pub fn save_component_meta(
 
 pub fn target_path_for(layout: &BenchLayout, kind: ComponentKind) -> PathBuf {
     match kind {
+        ComponentKind::Gate => crate::instances::shared_gate_exe(),
         ComponentKind::Velocity => layout.velocity_jar(),
         ComponentKind::Geyser => layout.velocity_plugins_dir().join("Geyser-Velocity.jar"),
         ComponentKind::Floodgate => layout.velocity_plugins_dir().join("Floodgate-Velocity.jar"),
         ComponentKind::Playit => layout.playitd_exe(),
     }
+}
+
+pub fn parse_gate_release_json(json_text: &str) -> Result<ComponentReleaseInfo, String> {
+    let root = parse_json(json_text)?;
+    let tag = root
+        .get_str("tag_name")
+        .map(str::to_string)
+        .ok_or_else(|| "Gate release missing tag_name".to_string())?;
+    let mut url = None;
+    let mut sha256 = None;
+    if let Some(assets) = root.get_array("assets") {
+        for asset in assets {
+            let name = asset.get_str("name").unwrap_or_default().to_ascii_lowercase();
+            if name.contains("windows") && (name.contains("amd64") || name.contains("x86_64")) && name.ends_with(".exe") {
+                if let Some(u) = asset.get_str("browser_download_url") {
+                    url = Some(u.to_string());
+                    if let Some(digest) = asset.get_str("digest") {
+                        sha256 = digest
+                            .strip_prefix("sha256:")
+                            .map(|h| h.trim().to_ascii_lowercase());
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    let download_url = url
+        .ok_or_else(|| "Gate release did not contain a windows_amd64.exe asset.".to_string())?;
+    Ok(ComponentReleaseInfo {
+        kind: ComponentKind::Gate,
+        version: tag.trim_start_matches('v').to_string(),
+        build: None,
+        download_url,
+        sha256,
+    })
 }
 
 pub fn parse_geyser_build_json(
@@ -266,6 +314,13 @@ pub fn parse_playit_release_json(json_text: &str) -> Result<ComponentReleaseInfo
 
 pub fn fetch_component_latest(kind: ComponentKind) -> Result<ComponentReleaseInfo, String> {
     match kind {
+        ComponentKind::Gate => {
+            let json = backend::fetch_text(
+                "https://api.github.com/repos/minekube/gate/releases/latest",
+                256 * 1024,
+            )?;
+            parse_gate_release_json(&json)
+        }
         ComponentKind::Velocity => {
             let (url, version, build) = backend::resolve_velocity_download_full()?;
             Ok(ComponentReleaseInfo {
@@ -317,7 +372,7 @@ fn verify_magic(kind: ComponentKind, path: &Path) -> Result<(), String> {
     f.read_exact(&mut magic)
         .map_err(|_| "Downloaded file is empty or truncated.".to_string())?;
     let ok = match kind {
-        ComponentKind::Playit => &magic == b"MZ",
+        ComponentKind::Gate | ComponentKind::Playit => &magic == b"MZ",
         ComponentKind::Velocity | ComponentKind::Geyser | ComponentKind::Floodgate => &magic == b"PK",
     };
     if !ok {

@@ -77,15 +77,19 @@ jobs:
           } else {
             "v${{ steps.meta.outputs.version }}"
           }
+          $exeSizeBytes = (Get-Item "dist/$exeName").Length
+          $exeSizeMb = [Math]::Round($exeSizeBytes / 1MB, 2)
+          "### Packaged executable size: **$exeSizeMb MB** ($exeSizeBytes bytes)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
           $manifest = [ordered]@{
-            version      = "${{ steps.meta.outputs.version }}"
-            tag          = $tag
-            commit       = "${{ steps.meta.outputs.short_sha }}"
-            published_at = "${{ steps.meta.outputs.build_time }}"
-            asset_name   = $exeName
-            asset_url    = "https://github.com/${{ github.repository }}/releases/download/$tag/$exeName"
-            sha256       = $hash
-            notes_url    = "https://github.com/${{ github.repository }}/releases/tag/$tag"
+            version          = "${{ steps.meta.outputs.version }}"
+            tag              = $tag
+            commit           = "${{ steps.meta.outputs.short_sha }}"
+            published_at     = "${{ steps.meta.outputs.build_time }}"
+            asset_name       = $exeName
+            asset_size_bytes = $exeSizeBytes
+            asset_url        = "https://github.com/${{ github.repository }}/releases/download/$tag/$exeName"
+            sha256           = $hash
+            notes_url        = "https://github.com/${{ github.repository }}/releases/tag/$tag"
           }
           $manifest | ConvertTo-Json -Depth 4 | Set-Content -Path "dist/latest.json" -Encoding utf8
 

@@ -107,14 +107,14 @@ pub(super) const CONFIG_FIELDS: &[ConfigField] = &[
     ConfigField { key: "allow-nether", label: "Allow nether", help: "Enable the Nether dimension", section: "World generation", kind: FieldKind::Bool, options: &[], default: "true" },
 
     // -- Performance (helps address "Can't keep up!" lag warnings) --
-    ConfigField { key: "view-distance", label: "View distance", help: "Chunk radius sent to clients (lower reduces bandwidth & RAM)", section: "Performance", kind: FieldKind::Text, options: &[], default: "10" },
-    ConfigField { key: "simulation-distance", label: "Simulation distance", help: "Active ticking chunk radius (lowering from 10→6–8 reduces lag)", section: "Performance", kind: FieldKind::Text, options: &[], default: "10" },
-    ConfigField { key: "calcite-chunk-workers", label: "Calcite chunk workers", help: "Background threads for chunk generation (empty = auto)", section: "Performance", kind: FieldKind::Text, options: &[], default: "" },
+    ConfigField { key: "view-distance", label: "View distance", help: "Chunk radius sent to clients (8 recommended; lower reduces bandwidth & RAM)", section: "Performance", kind: FieldKind::Text, options: &[], default: "8" },
+    ConfigField { key: "simulation-distance", label: "Simulation distance", help: "Active ticking chunk radius (6 recommended to cut tick lag spikes)", section: "Performance", kind: FieldKind::Text, options: &[], default: "6" },
+    ConfigField { key: "calcite-chunk-workers", label: "Calcite chunk workers", help: "Background threads for chunk generation (empty = auto; cores - 1 recommended)", section: "Performance", kind: FieldKind::Text, options: &[], default: "" },
     ConfigField { key: "pause-when-empty-seconds", label: "Pause when empty", help: "Seconds with zero players before ticking pauses", section: "Performance", kind: FieldKind::Text, options: &[], default: "60" },
     ConfigField { key: "sync-chunk-writes", label: "Sync chunk writes", help: "Flush chunk saves synchronously (safer, can cause tick spikes)", section: "Performance", kind: FieldKind::Bool, options: &[], default: "true" },
-    ConfigField { key: "entity-broadcast-range-percentage", label: "Entity range %", help: "How far entities render to clients (10–1000)", section: "Performance", kind: FieldKind::Text, options: &[], default: "100" },
+    ConfigField { key: "entity-broadcast-range-percentage", label: "Entity range %", help: "How far entities render to clients (80 recommended; range 10–1000)", section: "Performance", kind: FieldKind::Text, options: &[], default: "80" },
     ConfigField { key: "max-tick-time", label: "Max tick time", help: "Watchdog threshold in ms (-1 disables)", section: "Performance", kind: FieldKind::Text, options: &[], default: "60000" },
-    ConfigField { key: "region-file-compression", label: "Region compression", help: "lz4 is faster on CPU than deflate", section: "Performance", kind: FieldKind::Choice, options: &["deflate", "lz4", "none"], default: "deflate" },
+    ConfigField { key: "region-file-compression", label: "Region compression", help: "lz4 is much faster on CPU than deflate", section: "Performance", kind: FieldKind::Choice, options: &["deflate", "lz4", "none"], default: "lz4" },
 
     // -- Security & network --
     ConfigField { key: "online-mode", label: "Online mode", help: "Require Mojang accounts (must stay off behind Velocity)", section: "Security & network", kind: FieldKind::Bool, options: &[], default: "false" },
@@ -126,7 +126,7 @@ pub(super) const CONFIG_FIELDS: &[ConfigField] = &[
     ConfigField { key: "enable-command-block", label: "Command blocks", help: "Enable command blocks", section: "Security & network", kind: FieldKind::Bool, options: &[], default: "false" },
     ConfigField { key: "broadcast-console-to-ops", label: "Broadcast console to ops", help: "Show console commands to operators", section: "Security & network", kind: FieldKind::Bool, options: &[], default: "true" },
     ConfigField { key: "accepts-transfers", label: "Accepts transfers", help: "Accept players transferred from another server", section: "Security & network", kind: FieldKind::Bool, options: &[], default: "false" },
-    ConfigField { key: "network-compression-threshold", label: "Compression threshold", help: "Packet size above which packets are compressed (-1 disables)", section: "Security & network", kind: FieldKind::Text, options: &[], default: "256" },
+    ConfigField { key: "network-compression-threshold", label: "Compression threshold", help: "Packet size above which packets are compressed (-1 disables double compression behind a proxy)", section: "Security & network", kind: FieldKind::Text, options: &[], default: "256" },
     ConfigField { key: "rate-limit", label: "Rate limit", help: "Max packets per second per player (0 disables)", section: "Security & network", kind: FieldKind::Text, options: &[], default: "0" },
 
     // -- Velocity & forwarding --

@@ -88,7 +88,7 @@ impl CalciteApp {
         let metrics = self.state.sys_metrics.clone();
         let diag = self.state.diagnostics.clone();
         let world_size = backend::format_bytes(self.state.world_bytes);
-        let components = self.state.components();
+        let components = self.state.components().to_vec();
         let cpu_history = self.state.cpu_history.clone();
         let ram_history = self.state.ram_history.clone();
 
@@ -119,9 +119,14 @@ impl CalciteApp {
                 None => "System CPU load".to_string(),
             }
         };
+        let proxy_label = match self.state.proxy_backend {
+            calcite_server::instances::ProxyBackend::Gate => "Gate+GeyserLite",
+            calcite_server::instances::ProxyBackend::Velocity => "Velocity",
+            calcite_server::instances::ProxyBackend::Direct => "Proxy",
+        };
         let cpu_detail = if running {
             match (metrics.calcite_cpu_pct, metrics.velocity_cpu_pct) {
-                (Some(c), Some(v)) => Some(format!("Total share: Calcite {c:.1}% · Velocity {v:.1}%")),
+                (Some(c), Some(v)) => Some(format!("Total share: Calcite {c:.1}% · {proxy_label} {v:.1}%")),
                 (Some(c), None) => Some(format!("Total PC share: {c:.1}%")),
                 _ => None,
             }
@@ -161,12 +166,22 @@ impl CalciteApp {
         };
         let ram_detail = if running {
             match (metrics.calcite_ram_bytes, metrics.velocity_ram_bytes) {
-                (Some(c), Some(v)) => Some(format!(
-                    "Calcite {} · Velocity {} (max {}M)",
-                    backend::format_bytes(c),
-                    backend::format_bytes(v),
-                    self.state.prefs.velocity_heap_mb
-                )),
+                (Some(c), Some(v)) => {
+                    if self.state.proxy_backend == calcite_server::instances::ProxyBackend::Velocity {
+                        Some(format!(
+                            "Calcite {} · Velocity {} (max {}M)",
+                            backend::format_bytes(c),
+                            backend::format_bytes(v),
+                            self.state.prefs.velocity_heap_mb
+                        ))
+                    } else {
+                        Some(format!(
+                            "Calcite {} · Gate+GeyserLite {}",
+                            backend::format_bytes(c),
+                            backend::format_bytes(v),
+                        ))
+                    }
+                }
                 (Some(c), None) => match metrics.calcite_private_bytes {
                     Some(priv_b) => Some(format!(
                         "Calcite WS {} · Private {}",
