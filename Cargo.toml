@@ -1,16 +1,16 @@
 [package]
 name = "calcite-server"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 
 [dependencies]
-gpui-kit = { version = "1", default-features = false, features = ["gpui-fast", "component", "assets"] }
+gpui-kit = "1"
 
 [profile.dev]
 debug = 0
 
 [profile.release]
-opt-level = "s"
+opt-level = 3
 lto = "thin"
 codegen-units = 1
 panic = "abort"

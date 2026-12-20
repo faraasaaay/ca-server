@@ -280,7 +280,10 @@ pub struct BenchState {
     sender: Sender<LifecycleMessage>,
     /// Cached readiness entries and JDK path so Overview never walks disk per frame.
     cached_components: Vec<BenchComponent>,
+    cached_ready: bool,
     pub cached_java_exe: Option<PathBuf>,
+    /// Cached log file list and sizes so Logs page never calls read_dir/metadata per frame.
+    cached_log_files: Vec<(PathBuf, u64)>,
     /// Incremental log tailing state.
     last_log_path: Option<PathBuf>,
     last_log_offset: u64,
@@ -383,7 +386,9 @@ impl BenchState {
             messages,
             sender,
             cached_components: Vec::new(),
+            cached_ready: false,
             cached_java_exe: None,
+            cached_log_files: Vec::new(),
             last_log_path: None,
             last_log_offset: 0,
             console_buf: String::new(),
@@ -471,14 +476,44 @@ impl BenchState {
         self.proxy_stack_enabled = self.proxy_backend.is_proxied();
         self.calcite_meta = backend::load_calcite_meta(&self.layout);
         self.refresh_component_cache();
+        self.refresh_log_files();
         self.refresh_playit_secret_status();
         self.refresh_world();
     }
 
-    /// Recompute cached readiness entries and `java.exe` location.
+    /// Recompute cached readiness flag, component entries, and `java.exe` location.
     pub fn refresh_component_cache(&mut self) {
         self.cached_java_exe = self.layout.find_java();
-        self.cached_components = self.layout.readiness();
+        let has_calcite = self.layout.calcite_exe().is_file();
+        let has_gate = self.layout.has_gate();
+        let has_velocity = self.layout.velocity_jar().is_file();
+        self.cached_ready = match self.proxy_backend {
+            ProxyBackend::Direct => has_calcite,
+            ProxyBackend::Gate => has_calcite && has_gate,
+            ProxyBackend::Velocity => has_calcite && has_velocity && self.cached_java_exe.is_some(),
+        };
+        self.cached_components = self.layout.readiness_for_backend(self.proxy_backend);
+    }
+
+    /// Zero-I/O cached readiness check for UI rendering.
+    pub fn is_ready(&self) -> bool {
+        self.cached_ready
+    }
+
+    /// Refresh cached log file list and byte sizes (called on page entry / refresh / clear).
+    pub fn refresh_log_files(&mut self) {
+        self.cached_log_files = backend::list_log_files(&self.layout)
+            .into_iter()
+            .map(|path| {
+                let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                (path, len)
+            })
+            .collect();
+    }
+
+    /// Zero-I/O cached log files and sizes for the Logs page.
+    pub fn log_files(&self) -> &[(PathBuf, u64)] {
+        &self.cached_log_files
     }
 
     /// Forward adaptive poll interval to the background metrics sampler.
@@ -520,6 +555,7 @@ impl BenchState {
         match backend::clear_calcite_log(&self.layout, self.phase.is_running()) {
             Ok(note) => {
                 self.reset_log_state();
+                self.refresh_log_files();
                 self.action_error = None;
                 self.action_note = Some(note);
             }

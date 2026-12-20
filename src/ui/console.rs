@@ -284,7 +284,7 @@ impl CalciteApp {
                                 .icon(IconName::Play)
                                 .primary()
                                 .small()
-                                .disabled(!self.state.layout.is_ready_for_mode(self.state.proxy_stack_enabled) || running)
+                                .disabled(!self.state.is_ready() || running)
                                 .on_click(cx.listener(Self::on_start)),
                             cx,
                         ))

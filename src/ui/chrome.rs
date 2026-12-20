@@ -40,6 +40,8 @@ impl CalciteApp {
                     this.page = page;
                     if page == Page::Console && this.console_auto_scroll {
                         this.console_scroll.scroll_to_bottom();
+                    } else if page == Page::Logs {
+                        this.state.refresh_log_files();
                     }
                     cx.notify();
                 }));
@@ -286,8 +288,7 @@ impl CalciteApp {
             Phase::SettingUp | Phase::Starting | Phase::Stopping => ("Working…", cx.theme().info),
         };
         let busy = phase.is_busy() || self.state.moving || self.state.calcite_updating;
-        let proxy_enabled = self.state.proxy_stack_enabled;
-        let ready = self.state.layout.is_ready_for_mode(proxy_enabled);
+        let ready = self.state.is_ready();
         let running = phase.is_running();
         let update_count = self.state.total_update_count();
 

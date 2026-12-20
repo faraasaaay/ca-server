@@ -1,4 +1,4 @@
-﻿use super::*;
+use super::*;
 
 impl CalciteApp {
     pub(super) fn player_row(
@@ -252,7 +252,7 @@ impl CalciteApp {
                                 .icon(IconName::Play)
                                 .primary()
                                 .small()
-                                .disabled(!self.state.layout.is_ready() || running)
+                                .disabled(!self.state.is_ready() || running)
                                 .on_click(cx.listener(Self::on_start))
                                 .into_any_element()
                         } else {

@@ -92,7 +92,7 @@ impl CalciteApp {
     }
 
     pub(super) fn render_logs(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let files = backend::list_log_files(&self.state.layout);
+        let files = self.state.log_files().to_vec();
         let selected = self.state.selected_log.clone();
         let wrap = self.log_wrap;
         let logs_folder = self.state.layout.logs_dir();
@@ -223,16 +223,17 @@ impl CalciteApp {
                                                 )
                                             })
                                             .children(files.into_iter().enumerate().map(
-                                                |(ix, path)| {
+                                                |(ix, (path, size_bytes))| {
                                                     let name = path
                                                         .file_name()
                                                         .and_then(|n| n.to_str())
                                                         .unwrap_or("log")
                                                         .to_string();
-                                                    let size_label = std::fs::metadata(&path)
-                                                        .ok()
-                                                        .map(|m| backend::format_bytes(m.len()))
-                                                        .unwrap_or_default();
+                                                    let size_label = if size_bytes > 0 {
+                                                        backend::format_bytes(size_bytes)
+                                                    } else {
+                                                        String::new()
+                                                    };
                                                     let active = selected.as_ref() == Some(&path);
                                                     div()
                                                         .id(("log-row", ix))

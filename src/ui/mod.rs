@@ -691,6 +691,7 @@ impl CalciteApp {
     }
 
     fn on_refresh_logs(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.state.refresh_log_files();
         let selected = self.state.selected_log.clone();
         if let Some(path) = selected {
             self.state.select_log(path);
@@ -841,16 +842,10 @@ impl Render for CalciteApp {
                     .when(self.state.calcite_updating, |col| {
                         col.child(self.render_update_progress(cx))
                     })
-                    .when(
-                        !self
-                            .state
-                            .layout
-                            .is_ready_for_mode(self.state.proxy_stack_enabled),
-                        |root| {
-                            let hint = missing_bench_hint(&self.state, cx).into_any_element();
-                            root.child(div().w_full().min_w_0().px_5().pt_3().child(hint))
-                        },
-                    )
+                    .when(!self.state.is_ready(), |root| {
+                        let hint = missing_bench_hint(&self.state, cx).into_any_element();
+                        root.child(div().w_full().min_w_0().px_5().pt_3().child(hint))
+                    })
                     .child(
                         div()
                             .flex_1()
